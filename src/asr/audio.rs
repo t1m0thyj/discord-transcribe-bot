@@ -1,9 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use opus2::{Channels, Decoder as OpusDecoder};
 use serenity::all::{ChannelId, GuildId, UserId};
 use serenity::http::Http;
 
@@ -19,8 +18,6 @@ pub use super::decoder::{decode_queue_capacity, decode_queue_depth};
 
 /// Interval at which silence advances for users who are not sending speech.
 pub const TICK: Duration = Duration::from_millis(20);
-/// Largest decoded Opus frame: 120 ms of 48 kHz stereo.
-const MAX_OPUS_FRAME_SAMPLES: usize = 5_760 * 2;
 
 #[derive(Clone, Copy)]
 struct IngestParams {
@@ -44,7 +41,7 @@ enum IngestOutcome {
     },
 }
 
-/// Per-call audio ingest: decodes each user's Opus packets, runs the speech
+/// Per-call audio ingest: runs each user's decoded audio through the speech
 /// frontend, and dispatches finished utterances to the decode queue.
 pub struct SessionAudio {
     http: Arc<Http>,
@@ -59,7 +56,6 @@ pub struct SessionAudio {
     silence_ticks_threshold: u32,
     rolling_ingest_max_ms: u64,
     rolling_ingest_context_ms: u64,
-    decoders: HashMap<UserId, OpusDecoder>,
     speaking_since_tick: HashSet<UserId>,
 }
 
@@ -93,7 +89,6 @@ impl SessionAudio {
             silence_ticks_threshold: config.silence_ticks_threshold,
             rolling_ingest_max_ms: config.rolling_ingest_max_ms,
             rolling_ingest_context_ms: config.rolling_ingest_context_ms,
-            decoders: HashMap::new(),
             speaking_since_tick: HashSet::new(),
         }
     }
@@ -106,35 +101,9 @@ impl SessionAudio {
         }
     }
 
-    /// Handles one Opus packet from a user.
-    pub fn push_opus(&mut self, user_id: UserId, packet: &[u8]) {
+    /// Handles one decoded packet (48 kHz stereo, interleaved) from a user.
+    pub fn push_pcm(&mut self, user_id: UserId, decoded: &[i16]) {
         self.runtime.packets_received.fetch_add(1, Ordering::Relaxed);
-        let decoder = match self.decoders.entry(user_id) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                match OpusDecoder::new(48_000, Channels::Stereo) {
-                    Ok(decoder) => entry.insert(decoder),
-                    Err(error) => {
-                        tracing::error!(guild = %self.guild_id, "failed to create Opus decoder: {error}");
-                        return;
-                    }
-                }
-            }
-        };
-        let mut pcm = vec![0i16; MAX_OPUS_FRAME_SAMPLES];
-        let frames = match decoder.decode(packet, &mut pcm, false) {
-            Ok(frames) => frames,
-            Err(error) => {
-                self.runtime.opus_decode_errors.fetch_add(1, Ordering::Relaxed);
-                tracing::debug!(guild = %self.guild_id, user = %user_id, "Opus decode failed: {error}");
-                return;
-            }
-        };
-        pcm.truncate(frames * 2);
-        self.push_pcm(user_id, &pcm);
-    }
-
-    fn push_pcm(&mut self, user_id: UserId, decoded: &[i16]) {
         let user_key = (self.guild_id, user_id);
         let ingest_params = self.ingest_params();
         let mut stream = self.streams.entry(user_key).or_default();

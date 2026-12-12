@@ -1,10 +1,13 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+use stall::StallDetector;
+
 use anyhow::Context as _;
 use chrono::Utc;
-use serenity::all::{Channel, ChannelId, ChannelType, GuildId, MessageId};
+use serenity::all::{Channel, ChannelId, ChannelType, GuildId, MessageId, UserId};
 use serenity::prelude::Context;
 use tokio::fs;
 use tokio::sync::{mpsc, RwLock};
@@ -13,10 +16,11 @@ use super::journal::transcript_writer_loop;
 use super::{AppState, CallSession, GuildRuntime, Utterance};
 
 mod finalize;
+mod stall;
 
 pub use finalize::{finalize_call_for_guild, maybe_finalize_on_empty_voice_channel};
 use crate::asr::{SessionAudio, SessionAudioConfig, TICK};
-use crate::voice::VoiceEvent;
+use crate::voice::{self, Call, CallEvent, DisconnectReason, ReceiveOptions, VoiceData};
 
 const TRANSCRIPT_ATTACHMENT_MAX_BYTES: u64 = 10 * 1024 * 1024;
 
@@ -38,9 +42,9 @@ pub(super) async fn start_call_session(
         anyhow::bail!("an active call session already exists for this guild");
     }
 
-    let voice_events = state
+    let call = state
         .voice
-        .join(ctx.shard.clone(), guild_id, voice_channel)
+        .join(guild_id, voice_channel)
         .await
         .context("failed to join voice channel")?;
 
@@ -107,24 +111,40 @@ pub(super) async fn start_call_session(
         Arc::clone(state),
         guild_id,
         runtime,
-        voice_events,
+        voice_channel,
+        call,
         audio,
     ));
 
     Ok(())
 }
 
-/// Feeds voice packets and 20 ms silence ticks into the session's audio ingest
-/// until the call ends. A voice connection that closes on its own (bot kicked,
-/// channel deleted) finalizes the call.
+/// Rejoins allowed per call when a speaker's audio stalls.
+const MAX_STALL_REJOINS: u32 = 2;
+
+/// Feeds each speaker's decoded audio and 20 ms silence ticks into the session's
+/// audio ingest until the call ends. A call that ends without /leave (the bot was
+/// disconnected, or the connection was lost for good) finalizes the session.
+///
+/// If a speaker keeps talking while none of their audio can be decrypted, the bot
+/// leaves and rejoins the call once to get fresh DAVE keys (see [`stall`]).
 async fn run_session_audio(
     ctx: Context,
     state: Arc<AppState>,
     guild_id: GuildId,
     runtime: Arc<GuildRuntime>,
-    mut events: mpsc::UnboundedReceiver<VoiceEvent>,
+    voice_channel: ChannelId,
+    mut call: Call,
     mut audio: SessionAudio,
 ) {
+    let mut events = call.events();
+    // Audio is tagged with the call generation so streams of a call that was
+    // rejoined cannot feed the session twice.
+    let (pcm_tx, mut pcm_rx) = mpsc::channel::<(u32, UserId, Option<Vec<i16>>)>(1024);
+    let mut generation = 0u32;
+    let mut subscribed = HashSet::new();
+    let mut stall = StallDetector::default();
+    let mut stall_rejoins = 0u32;
     let mut tick = tokio::time::interval(TICK);
     loop {
         let current = state.active_calls.contains_key(&guild_id)
@@ -136,27 +156,115 @@ async fn run_session_audio(
             return;
         }
         tokio::select! {
-            event = events.recv() => match event {
-                Some(VoiceEvent::Audio { user_id, opus }) => audio.push_opus(user_id, &opus),
-                Some(VoiceEvent::Status(status)) => {
-                    let closed = status == "destroyed";
-                    *runtime.voice_status.lock().expect("voice status mutex poisoned") = status;
-                    if closed {
+            event = events.next() => match event {
+                Some(CallEvent::SpeakingStarted(user) | CallEvent::Speaking { user_id: user, .. }) => {
+                    if matches!(event, Some(CallEvent::SpeakingStarted(_))) {
+                        stall.speaking_started(voice::user_id(user), Instant::now());
+                    }
+                    if subscribed.insert(user) {
+                        let mut stream = call.subscribe_with(user, ReceiveOptions::new().decode(true));
+                        let tx = pcm_tx.clone();
+                        let user_id = voice::user_id(user);
+                        let stream_generation = generation;
                         tokio::spawn(async move {
-                            if let Err(error) =
-                                finalize::finalize_call_for_voice_closed(&ctx, &state, guild_id, &runtime).await
-                            {
-                                tracing::error!(guild = %guild_id, "failed to finalize call after voice closed: {error:#}");
+                            while let Some(packet) = stream.next().await {
+                                if let VoiceData::Pcm(pcm) = packet.audio {
+                                    if tx.send((stream_generation, user_id, Some(pcm))).await.is_err() {
+                                        return;
+                                    }
+                                }
                             }
+                            let _ = tx.send((stream_generation, user_id, None)).await;
                         });
-                        return;
                     }
                 }
+                Some(CallEvent::SpeakingStopped(user)) => {
+                    let user_id = voice::user_id(user);
+                    let Some(silent_bursts) = stall.speaking_stopped(user_id, Instant::now()) else {
+                        continue;
+                    };
+                    if stall_rejoins >= MAX_STALL_REJOINS {
+                        tracing::warn!(guild = %guild_id, user = %user_id, silent_bursts,
+                            "speaker audio stalled; rejoin limit reached, not rejoining again");
+                        stall.reset();
+                        continue;
+                    }
+                    stall_rejoins += 1;
+                    tracing::warn!(guild = %guild_id, user = %user_id, silent_bursts,
+                        attempt = stall_rejoins,
+                        "speaker audio stalled (no decryptable audio while speaking); rejoining voice");
+                    set_voice_status(&runtime, "rejoining after audio stall".to_string());
+                    generation += 1;
+                    subscribed.clear();
+                    stall.reset();
+                    if let Err(error) = call.leave().await {
+                        tracing::warn!(guild = %guild_id, "failed to leave voice before rejoin: {error}");
+                    }
+                    match state.voice.join(guild_id, voice_channel).await {
+                        Ok(new_call) => {
+                            call = new_call;
+                            events = call.events();
+                            set_voice_status(&runtime, "connected".to_string());
+                            tracing::info!(guild = %guild_id, "voice rejoined after audio stall");
+                        }
+                        Err(error) => {
+                            set_voice_status(&runtime, "disconnected: rejoin failed".to_string());
+                            tracing::error!(guild = %guild_id, "voice rejoin after audio stall failed: {error:#}");
+                            spawn_finalize_after_voice_closed(ctx, state, guild_id, runtime);
+                            return;
+                        }
+                    }
+                }
+                Some(CallEvent::Resumed | CallEvent::Reconnected) => {
+                    set_voice_status(&runtime, "connected".to_string());
+                }
+                Some(CallEvent::Disconnected(reason)) => {
+                    set_voice_status(&runtime, format!("disconnected: {reason}"));
+                    if !matches!(reason, DisconnectReason::Left) {
+                        tracing::warn!(guild = %guild_id, "voice call ended: {reason}");
+                        spawn_finalize_after_voice_closed(ctx, state, guild_id, runtime);
+                    }
+                    return;
+                }
+                Some(_) => {}
                 None => return,
+            },
+            Some((pcm_generation, user_id, pcm)) = pcm_rx.recv() => {
+                if pcm_generation != generation {
+                    continue;
+                }
+                match pcm {
+                    Some(pcm) => {
+                        stall.audio(user_id);
+                        audio.push_pcm(user_id, &pcm);
+                    }
+                    None => {
+                        subscribed.retain(|user| voice::user_id(*user) != user_id);
+                    }
+                }
             },
             _ = tick.tick() => audio.tick(),
         }
     }
+}
+
+fn spawn_finalize_after_voice_closed(
+    ctx: Context,
+    state: Arc<AppState>,
+    guild_id: GuildId,
+    runtime: Arc<GuildRuntime>,
+) {
+    tokio::spawn(async move {
+        if let Err(error) =
+            finalize::finalize_call_for_voice_closed(&ctx, &state, guild_id, &runtime).await
+        {
+            tracing::error!(guild = %guild_id, "failed to finalize call after voice closed: {error:#}");
+        }
+    });
+}
+
+fn set_voice_status(runtime: &GuildRuntime, status: String) {
+    *runtime.voice_status.lock().expect("voice status mutex poisoned") = status;
 }
 
 pub(crate) async fn maybe_load_thread_context(

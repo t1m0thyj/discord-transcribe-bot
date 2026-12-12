@@ -40,13 +40,17 @@ impl EventHandler for Handler {
 
     async fn ready(&self, ctx: Context, ready: serenity::all::Ready) {
         tracing::info!("Connected as {}", ready.user.name);
+        let shard_count = ready.shard.map_or(1, |shard| shard.total);
+        self.state
+            .voice
+            .shard_ready(ctx.shard_id.0, shard_count, ready.user.id, ctx.shard.clone());
         if let Err(e) = app::register_commands(&ctx).await {
             tracing::error!("failed to register slash commands: {e:#}");
         }
     }
 
     async fn voice_server_update(&self, _ctx: Context, event: serenity::all::VoiceServerUpdateEvent) {
-        self.state.voice.voice_server_update(&event).await;
+        self.state.voice.voice_server_update(&event);
     }
 
     async fn voice_state_update(
@@ -56,7 +60,7 @@ impl EventHandler for Handler {
         new: serenity::all::VoiceState,
     ) {
         if new.user_id == ctx.cache.current_user().id {
-            self.state.voice.voice_state_update(&new).await;
+            self.state.voice.voice_state_update(&new);
         }
 
         if let Some(guild_id) = new.guild_id {
@@ -134,10 +138,7 @@ async fn run() -> anyhow::Result<()> {
 
     let cfg = AppConfig::from_env()?;
 
-    let voice = voice::Voice::start()
-        .await
-        .context("starting the voice sidecar")?;
-    let state = Arc::new(AppState::new(cfg.clone(), voice).context("initializing app state")?);
+    let state = Arc::new(AppState::new(cfg.clone()).context("initializing app state")?);
 
     let intents = GatewayIntents::GUILDS
         | GatewayIntents::GUILD_MESSAGES

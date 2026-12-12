@@ -72,10 +72,6 @@ pub(super) async fn handle_status(
         .as_ref()
         .map(|v| v.packets_received.load(Ordering::Relaxed))
         .unwrap_or(0);
-    let opus_decode_errors = runtime
-        .as_ref()
-        .map(|v| v.opus_decode_errors.load(Ordering::Relaxed))
-        .unwrap_or(0);
     let inflight = runtime
         .as_ref()
         .map(|v| v.transcription_inflight.load(Ordering::SeqCst))
@@ -179,7 +175,6 @@ pub(super) async fn handle_status(
         decode_jobs_with_text,
         asr_decode_errors,
         packets_received,
-        opus_decode_errors,
         rtf = format!("{rtf:.3}"),
         avg_decode_ms = format!("{avg_decode_ms:.1}"),
         avg_queue_wait_ms = format!("{avg_queue_wait_ms:.1}"),
@@ -188,12 +183,11 @@ pub(super) async fn handle_status(
     );
 
     Ok(format!(
-        "Transcription status\nVoice channel: <#{}>\nActive for: {hh:02}:{mm:02}:{ss:02}\nParticipants in voice: {}\nVoice connection: {}\nVoice packets received: {}\nOpus decode errors: {}\nQueue depth: {}/{} [{}]\nASR in-flight: {}\nPending commits: {}\nASR decode errors: {}\nRTF (decode/audio): {:.3} [{}]\nDecode wait/decode ms (avg): {:.1}/{:.1}\nDecode shed: {} ({:.2}/min) [{}]\nTranscript utterances: {}",
+        "Transcription status\nVoice channel: <#{}>\nActive for: {hh:02}:{mm:02}:{ss:02}\nParticipants in voice: {}\nVoice connection: {}\nVoice packets received: {}\nQueue depth: {}/{} [{}]\nASR in-flight: {}\nPending commits: {}\nASR decode errors: {}\nRTF (decode/audio): {:.3} [{}]\nDecode wait/decode ms (avg): {:.1}/{:.1}\nDecode shed: {} ({:.2}/min) [{}]\nTranscript utterances: {}",
         voice_channel.get(),
         participants,
         voice_status,
         packets_received,
-        opus_decode_errors,
         queue_depth,
         queue_capacity,
         queue_alert,

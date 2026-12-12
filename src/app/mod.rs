@@ -89,7 +89,6 @@ pub struct GuildRuntime {
     pub decode_queue_wait_total_ms: AtomicUsize,
     pub decode_shed_total: AtomicUsize,
     pub packets_received: AtomicU64,
-    pub opus_decode_errors: AtomicU64,
     pub voice_status: std::sync::Mutex<String>,
     pub transcription_started_notified: AtomicBool,
 }
@@ -108,8 +107,7 @@ impl GuildRuntime {
             decode_queue_wait_total_ms: AtomicUsize::new(0),
             decode_shed_total: AtomicUsize::new(0),
             packets_received: AtomicU64::new(0),
-            opus_decode_errors: AtomicU64::new(0),
-            voice_status: std::sync::Mutex::new("ready".to_string()),
+            voice_status: std::sync::Mutex::new("connected".to_string()),
             transcription_started_notified: AtomicBool::new(false),
         }
     }
@@ -143,7 +141,7 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(cfg: AppConfig, voice: Voice) -> anyhow::Result<Self> {
+    pub fn new(cfg: AppConfig) -> anyhow::Result<Self> {
         let asr = Arc::new(AsrEngine::new(
             &cfg.asr.model_dir,
             cfg.asr.num_threads,
@@ -186,7 +184,7 @@ impl AppState {
             post_call_summary_post_in_thread: cfg.summary.post_in_thread,
             post_call_summary_include_in_markdown: cfg.summary.include_in_markdown,
             asr,
-            voice,
+            voice: Voice::default(),
             streams: Arc::new(DashMap::new()),
             guild_runtimes: DashMap::new(),
         })

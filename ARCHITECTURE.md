@@ -15,10 +15,9 @@ This document describes the implemented runtime, its durability boundaries, and 
 ```mermaid
 flowchart TD
 	Join["/join or autojoin"] --> Start["Create CallSession and JSONL journal"]
-	Start --> Attach["Join voice through the sidecar"]
+	Start --> Attach["Join voice with djs-voice"]
 
-	Sidecar["voice-sidecar: decrypted Opus per user"] --> Opus["Per-user Opus decode, 48 kHz stereo"]
-	Opus --> Ingest["Per-user ingest frontend"]
+	Voice["djs-voice: decoded 48 kHz stereo PCM per speaker"] --> Ingest["Per-user ingest frontend"]
 	Tick["20 ms tick"] --> Silence["Advance silence for users not speaking"]
 	Silence --> Segment
 
@@ -55,7 +54,7 @@ The queue is global across guilds, bounded to eight chunks, and intentionally sh
 
 ## Voice Connection
 
-Discord voice runs in `voice-sidecar`, a small @discordjs/voice program compiled into a standalone executable with Bun. The bot keeps its single Discord gateway connection and relays the voice credentials to the sidecar, and the sidecar handles the voice gateway (v8, with buffered resume), UDP, transport decryption, and DAVE end-to-end decryption. The two processes exchange newline-delimited JSON over stdio; see `voice-sidecar/index.mjs` for the protocol. The sidecar exits when the bot exits, and the bot exits if the sidecar stops.
+Discord voice uses djs-voice. Serenity keeps the bot's single Discord gateway connection; `src/voice.rs` relays the bot's voice state and voice server updates to djs-voice and sends its voice-state requests through serenity's shards. djs-voice handles the voice gateway (v8, with buffered resume), UDP, transport decryption, DAVE end-to-end decryption (including rejoining the MLS group after an invalid commit or welcome), and Opus decoding. The session subscribes to each user's decoded audio the first time they speak.
 
 ## Audio And Transcription
 
@@ -82,8 +81,9 @@ Discord voice runs in `voice-sidecar`, a small @discordjs/voice program compiled
 
 ## Failure Handling And Observability
 
-- Voice reconnection is handled by @discordjs/voice. If the voice connection closes for good (the bot is kicked or the channel is deleted), the call is finalized.
-- Opus decode failures, resample failures, ASR errors, journal failures, and queue shedding are logged; voice and decode counters are reflected in `/status`.
+- If a speaker talks through three bursts of over a second each while none of their audio can be decrypted (usually out-of-sync DAVE keys), the bot leaves and rejoins the call, at most twice per call, and logs a warning. Speaking events come from packet arrival, before decryption, so silence never triggers this.
+- Voice reconnection is handled by djs-voice. If the voice connection closes for good (the bot is kicked or the channel is deleted), the call is finalized.
+- Resample failures, ASR errors, journal failures, and queue shedding are logged; voice and decode counters are reflected in `/status`.
 - A poisoned decode-queue mutex is recovered rather than crashing the worker.
 - Journal write failures are logged; later queued records continue to be processed, but the failed utterance is not durable.
 
@@ -105,9 +105,8 @@ Before normal startup, the CLI handles `init`, `doctor`, and help requests. `ini
 - `src/cli.rs`: startup command parsing, template initialization, and local preflight checks.
 - `src/config.rs`: `.env`, TOML, and runtime configuration resolution.
 - `src/ai/`: AI client facade and prompt construction (`mod.rs`), OpenAI-compatible HTTP transport (`openai.rs`), and SSE parsing (`stream.rs`).
-- `src/voice.rs`: voice sidecar process and gateway relay.
-- `voice-sidecar/index.mjs`: @discordjs/voice connection and per-user Opus receive.
-- `src/asr/audio.rs`: Opus decode, segmentation, and decode dispatch.
+- `src/voice.rs`: djs-voice manager and gateway relay.
+- `src/asr/audio.rs`: per-user ingest, segmentation, and decode dispatch.
 - `src/asr/frontend.rs`: downmix, high-pass, denoise bypass, resampling, VAD, and preroll.
 - `src/asr/pipeline.rs`: recognizer setup, dispatch gate, tail trim, and stream-state types.
 - `src/asr/models.rs`: model-layout detection and sherpa-onnx recognizer wiring.

@@ -34,29 +34,17 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
-        run: apt-get update && apt-get install -y --no-install-recommends cmake pkg-config unzip
+        run: apt-get update && apt-get install -y --no-install-recommends cmake pkg-config
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - uses: oven-sh/setup-bun@v2
-      - name: Build voice sidecar
-        working-directory: voice-sidecar
-        run: |
-          bun install --frozen-lockfile
-          bun run build
       - name: Build release binary
         run: cargo build --locked --release --target ${{ matrix.target }}
-      - name: Collect binaries
-        shell: bash
-        run: |
-          mkdir dist
-          cp target/${{ matrix.target }}/release/transcribe-bot${{ matrix.extension || '' }} dist/
-          cp voice-sidecar/voice-sidecar${{ matrix.extension || '' }} dist/
-      - name: Upload binaries
+      - name: Upload binary
         uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
-          path: dist/
+          path: target/${{ matrix.target }}/release/transcribe-bot${{ matrix.extension || '' }}
           if-no-files-found: error
 
   test:
