@@ -1,7 +1,7 @@
 use std::fs::OpenOptions;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::Command as ProcessCommand;
+use std::process::{Command as ProcessCommand, Stdio};
 
 use anyhow::Context as _;
 
@@ -92,7 +92,22 @@ pub(crate) fn download_model(repo_id: &str) -> anyhow::Result<()> {
     })?;
 
     println!("Hugging Face CLI: {}", hf.display());
-    run_hf(&hf, ["models", "info", repo_id]).context("checking Hugging Face model")?;
+    let info = hf_model_info(&hf, repo_id).context("checking Hugging Face model")?;
+    println!("{}", info.trim_end());
+
+    let skipped = match repository_files(&info) {
+        Some(files) => redundant_full_precision_files(&files),
+        None => {
+            println!("\nCould not read the repository file list; downloading every file.");
+            Vec::new()
+        }
+    };
+    if !skipped.is_empty() {
+        println!(
+            "\nSkipping full-precision files that have int8 versions: {}",
+            skipped.join(", ")
+        );
+    }
 
     println!("\nDownload {repo_id} to {}? [Y/n]", destination.display());
     if !confirm_download()? {
@@ -100,21 +115,55 @@ pub(crate) fn download_model(repo_id: &str) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    run_hf(
-        &hf,
-        [
-            "download",
-            repo_id,
-            "--local-dir",
-            &destination.to_string_lossy(),
-        ],
-    )
-    .context("downloading Hugging Face model")?;
+    let mut arguments = vec![
+        "download".to_string(),
+        repo_id.to_string(),
+        "--local-dir".to_string(),
+        destination.to_string_lossy().into_owned(),
+    ];
+    arguments.extend(skipped.iter().map(|file| format!("--exclude={file}")));
+    run_hf(&hf, arguments.iter().map(String::as_str)).context("downloading Hugging Face model")?;
     check_downloaded_model(&destination)?;
     println!("\nAdd this to the [asr] section of config.toml:");
     println!("model_dir = \"models/{repository}\"");
+    println!("\nSome models need other [asr] settings; see Suggested Models in USAGE.md.");
 
     Ok(())
+}
+
+fn hf_model_info(hf: &Path, repo_id: &str) -> anyhow::Result<String> {
+    let output = ProcessCommand::new(hf)
+        .args(["models", "info", repo_id])
+        .stderr(Stdio::inherit())
+        .output()
+        .with_context(|| format!("failed to start {}", hf.display()))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        anyhow::bail!("Hugging Face CLI exited with {}", output.status)
+    }
+}
+
+fn repository_files(info: &str) -> Option<Vec<String>> {
+    let info: serde_json::Value = serde_json::from_str(info).ok()?;
+    info.get("siblings")?
+        .as_array()?
+        .iter()
+        .map(|file| Some(file.get("rfilename")?.as_str()?.to_string()))
+        .collect()
+}
+
+/// Model loading prefers int8 files, so their full-precision counterparts are never used.
+fn redundant_full_precision_files(files: &[String]) -> Vec<String> {
+    files
+        .iter()
+        .filter(|file| {
+            file.strip_suffix(".onnx")
+                .or_else(|| file.strip_suffix(".weights"))
+                .is_some_and(|stem| files.contains(&format!("{stem}.int8.onnx")))
+        })
+        .cloned()
+        .collect()
 }
 
 fn run_hf<'a>(hf: &Path, arguments: impl IntoIterator<Item = &'a str>) -> anyhow::Result<()> {
@@ -306,7 +355,8 @@ mod tests {
 
     use super::{
         find_hf_cli_in_paths, is_download_confirmation, model_destination, parse_command,
-        parse_repo_id, write_template_if_missing, Command,
+        parse_repo_id, redundant_full_precision_files, repository_files, write_template_if_missing,
+        Command,
     };
 
     struct TempDir(PathBuf);
@@ -409,6 +459,25 @@ mod tests {
             find_hf_cli_in_paths(vec![directory.0.clone()]),
             Some(executable)
         );
+    }
+
+    #[test]
+    fn download_skips_only_full_precision_files_with_int8_versions() {
+        let info = r#"{"siblings": [
+            {"rfilename": "encoder.int8.onnx"},
+            {"rfilename": "encoder.onnx"},
+            {"rfilename": "encoder.weights"},
+            {"rfilename": "preprocess.onnx"},
+            {"rfilename": "tokens.txt"}
+        ]}"#;
+        assert_eq!(
+            redundant_full_precision_files(&repository_files(info).unwrap()),
+            ["encoder.onnx", "encoder.weights"]
+        );
+
+        let full_precision_only = ["encoder.onnx", "encoder.weights"].map(String::from);
+        assert!(redundant_full_precision_files(&full_precision_only).is_empty());
+        assert_eq!(repository_files("not JSON"), None);
     }
 
     #[test]

@@ -35,12 +35,12 @@ On Windows, use the Visual Studio Build Tools C++ workload. The workspace includ
 5. Download the selected ASR model. For the recommended starting model:
 
    ```bash
-   hf download velddev/Underdog-Bark-3.0-Plus-sherpa-onnx --local-dir models/Underdog-Bark-3.0-Plus-sherpa-onnx --include "*.int8.onnx" --include tokens.txt --include LICENSE --include NOTICE --include README.md
+   ./transcribe-bot download velddev/Underdog-Bark-3.0-Plus-sherpa-onnx
    ```
 
-   This fetches only the int8 files, and the generated `config.toml` already has the matching `[asr]` settings. For any other suggested model, run `./transcribe-bot download owner/repo` (or `cargo run -- download owner/repo` from source), then update `[asr]` as described in the [usage guide](USAGE.md#suggested-models).
+   From a source checkout, use `cargo run -- download velddev/Underdog-Bark-3.0-Plus-sherpa-onnx` instead. The generated `config.toml` already has the matching `[asr]` settings; for any other model, update them as described in the [usage guide](USAGE.md#suggested-models).
 
-   **Note:** If `hf` is missing, install it with `python -m pip install --upgrade huggingface_hub`. For gated models, authenticate first with `hf auth login`.
+   **Note:** For gated models, authenticate first with `hf auth login`.
 
 6. Run `./transcribe-bot doctor` (or `cargo run -- doctor` from source) to validate the configuration, ASR model, and configured AI provider.
 7. Start the bot with `./transcribe-bot`, or `cargo run --release` from a source checkout. On Windows, use `./transcribe-bot.exe`.

@@ -8,32 +8,26 @@ Complete [configuration](README.md#configuring) before inviting the bot to a ser
 | --- | --- |
 | `transcribe-bot init` | Create `.env` and `config.toml` from the bundled templates without overwriting existing files. Use `cargo run -- init` from a source checkout. |
 | `transcribe-bot doctor` | Validate configuration and the local ASR model, then contact the AI API to confirm the configured model is listed (without generating text). Transient failures are retried; failure also notes that a non-standard server may still support chat completions without model discovery. Use `cargo run -- doctor` from a source checkout. |
-| `transcribe-bot download owner/repo` | Find the `hf` CLI, display the model's Hub information, ask before downloading it into `models/repo`, and verify the detected ASR layout. If `hf` is missing, it prints the `pip` installation command. Use `cargo run -- download owner/repo` from a source checkout. |
+| `transcribe-bot download owner/repo` | Find the `hf` CLI, display the model's Hub information, ask before downloading it into `models/repo` (skipping full-precision files that have int8 versions), and verify the detected ASR layout. If `hf` is missing, it prints the `pip` installation command. Use `cargo run -- download owner/repo` from a source checkout. |
 
 When the default `config.toml` is missing, starting the bot performs the same initialization and then exits so the generated files can be configured. `init` is useful for preparing a release-binary directory explicitly.
 
 ## Suggested Models
 
-Run `transcribe-bot download owner/repo` for a model below. It displays Hub information, asks before downloading, and verifies the downloaded layout. When `hf` is missing, it prints the `pip` installation command. Set `[asr].model_dir` to the downloaded `models/repo` directory, then run `transcribe-bot doctor`. Underdog Bark Plus, the default, has its own [download command and settings](#underdog-bark-plus).
+Run `transcribe-bot download owner/repo` for a model below. It displays Hub information, asks before downloading, and verifies the downloaded layout. When `hf` is missing, it prints the `pip` installation command. Set `[asr].model_dir` to the downloaded `models/repo` directory, then run `transcribe-bot doctor`. Underdog Bark Plus, the default, also needs the [settings below](#underdog-bark-plus).
 
 | Model | Rank | Approx. download | Notes |
 | --- | --- | ---: | --- |
 | [Moonshine Base EN INT8](https://huggingface.co/csukuangfj/sherpa-onnx-moonshine-base-en-int8) | Light | 274 MiB | Use when system resources are limited. |
-| [Whisper Base EN](https://huggingface.co/csukuangfj/sherpa-onnx-whisper-base.en) | Medium | 432 MiB | English-only Whisper baseline. |
+| [Whisper Base EN](https://huggingface.co/csukuangfj/sherpa-onnx-whisper-base.en) | Medium | 154 MiB | English-only Whisper baseline. |
 | [Nemo Parakeet TDT 0.6B v2 INT8](https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8) | Medium | 631 MiB | Alternative to Bark Plus; stronger on clean, read speech. |
 | [Underdog Bark 3.0 Plus INT8](https://huggingface.co/velddev/Underdog-Bark-3.0-Plus-sherpa-onnx) | Medium | 653 MiB | Recommended starting point for most systems. English only; unofficial NeMo conversion. |
 | [Qwen3 ASR 0.6B INT8](https://huggingface.co/csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25) | Heavy | 954 MiB | Higher-capacity ASR model. |
-| [Whisper Distil Medium EN](https://huggingface.co/csukuangfj/sherpa-onnx-whisper-distil-medium.en) | Heavy | 2.0 GiB | Largest bundled option. |
+| [Whisper Distil Medium EN](https://huggingface.co/csukuangfj/sherpa-onnx-whisper-distil-medium.en) | Heavy | 548 MiB | Distilled Whisper Medium, English only. |
 
 ### Underdog Bark Plus
 
-```bash
-hf download velddev/Underdog-Bark-3.0-Plus-sherpa-onnx --local-dir models/Underdog-Bark-3.0-Plus-sherpa-onnx --include "*.int8.onnx" --include tokens.txt --include LICENSE --include NOTICE --include README.md
-```
-
-This uses the Hugging Face CLI to download only the int8 ONNX files, tokens, model card, and licence notices, avoiding the repository's full-precision weights. The generic `transcribe-bot download` command downloads the entire repository.
-
-New `config.toml` files already contain these values. For an existing one, set them in its `[asr]` section:
+New `config.toml` files already contain the settings below. For an existing one, add them to its `[asr]` section:
 
 ```toml
 [asr]
