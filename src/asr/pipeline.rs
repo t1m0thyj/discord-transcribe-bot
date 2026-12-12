@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -5,6 +6,8 @@ use anyhow::Context as _;
 use dashmap::DashMap;
 use serenity::all::{GuildId, UserId};
 use sherpa_onnx::{OfflineRecognizer, OfflineRecognizerConfig};
+
+use crate::config::AsrRuntimeConfig;
 
 use super::frontend::{compute_rms, IngestFrontend};
 use super::models::{configure_model, resolve_model_dir, WHISPER_EN_TAIL_PADDING_FRAMES};
@@ -70,20 +73,23 @@ pub fn trim_finalize_tail(pcm: &mut Vec<f32>, silence_ticks: u32) {
 
 pub struct AsrEngine {
     recognizer: Arc<OfflineRecognizer>,
+    leading_silence_samples: usize,
+    remove_tokens: Vec<String>,
 }
 
 impl AsrEngine {
-    pub fn new(
-        model_dir: &str,
-        asr_num_threads: i32,
-        forced_family_hint: Option<&str>,
-    ) -> anyhow::Result<Self> {
+    pub fn new(options: &AsrRuntimeConfig) -> anyhow::Result<Self> {
+        let model_dir = &options.model_dir;
         let model_base = resolve_model_dir(model_dir)?;
         let mut cfg = OfflineRecognizerConfig::default();
 
-        let selected_backend = configure_model(&mut cfg, &model_base, forced_family_hint)?;
+        let selected_backend =
+            configure_model(&mut cfg, &model_base, options.model_family.as_deref())?;
 
-        cfg.model_config.num_threads = asr_num_threads.clamp(1, 8);
+        cfg.model_config.num_threads = options.num_threads.clamp(1, 8);
+        let leading_silence_samples = (options.leading_silence_ms as usize)
+            .checked_mul(16)
+            .context("ASR leading silence is too large")?;
 
         let recognizer = OfflineRecognizer::create(&cfg).ok_or_else(|| {
             anyhow::anyhow!(
@@ -107,22 +113,46 @@ impl AsrEngine {
             );
         }
 
+        if options.leading_silence_ms > 0 {
+            tracing::info!(
+                leading_silence_ms = options.leading_silence_ms,
+                "ASR input padding enabled"
+            );
+        }
+
         Ok(Self {
             recognizer: Arc::new(recognizer),
+            leading_silence_samples,
+            remove_tokens: options.remove_tokens.clone(),
         })
     }
 
     pub fn transcribe_16k_mono(&self, samples: &[f32]) -> String {
+        let samples = prepare_decode_samples(samples, self.leading_silence_samples);
         let stream = self.recognizer.create_stream();
-        stream.accept_waveform(16_000, samples);
+        stream.accept_waveform(16_000, &samples);
         self.recognizer.decode(&stream);
-        stream
-            .get_result()
-            .map(|r| r.text)
-            .unwrap_or_default()
-            .trim()
-            .to_string()
+        let text = stream.get_result().map(|r| r.text).unwrap_or_default();
+        clean_decode_text(text, &self.remove_tokens)
     }
+}
+
+fn prepare_decode_samples(samples: &[f32], leading_silence_samples: usize) -> Cow<'_, [f32]> {
+    if leading_silence_samples > 0 {
+        // Input context does not change endpoint detection or transcript timing.
+        let mut padded = vec![0.0; leading_silence_samples];
+        padded.extend_from_slice(samples);
+        Cow::Owned(padded)
+    } else {
+        Cow::Borrowed(samples)
+    }
+}
+
+fn clean_decode_text(mut text: String, remove_tokens: &[String]) -> String {
+    for token in remove_tokens {
+        text = text.replace(token, "");
+    }
+    text.trim().to_string()
 }
 
 #[derive(Default)]
@@ -183,7 +213,83 @@ pub type Streams = DashMap<(GuildId, UserId), UserStreamState>;
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_rejection_reason, should_dispatch_chunk, trim_finalize_tail};
+    use super::{
+        clean_decode_text, decode_rejection_reason, prepare_decode_samples, should_dispatch_chunk,
+        trim_finalize_tail, AsrEngine,
+    };
+
+    #[test]
+    fn input_padding_preserves_audio_and_zero_padding_borrows() {
+        let samples = [0.5, -0.25, 0.125];
+        let padded = prepare_decode_samples(&samples, 4_000);
+        assert_eq!(padded.len(), 4_003);
+        assert!(padded[..4_000].iter().all(|sample| *sample == 0.0));
+        assert_eq!(&padded[4_000..], &samples);
+        let unpadded = prepare_decode_samples(&samples, 0);
+        assert!(matches!(unpadded, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(&*unpadded, &samples);
+    }
+
+    #[test]
+    fn cleanup_removes_only_configured_tokens() {
+        let tokens = vec!["<unk>".to_string(), "<noise>".to_string()];
+        assert_eq!(
+            clean_decode_text(" <unk>Hello <noise>world. ".to_string(), &tokens),
+            "Hello world."
+        );
+        assert_eq!(
+            clean_decode_text(" <unk>Hello ".to_string(), &[]),
+            "<unk>Hello"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires ASR_TEST_MODEL_DIR and ASR_TEST_PCM_PATH (16 kHz mono f32le)"]
+    fn trial_local_asr_model() {
+        let model_dir = std::env::var("ASR_TEST_MODEL_DIR").expect("ASR_TEST_MODEL_DIR");
+        let pcm_path = std::env::var("ASR_TEST_PCM_PATH").expect("ASR_TEST_PCM_PATH");
+        let bytes = std::fs::read(pcm_path).expect("read PCM audio");
+        assert_eq!(bytes.len() % 4, 0, "expected f32le samples");
+        let samples: Vec<f32> = bytes
+            .chunks_exact(4)
+            .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+            .collect();
+        assert!(samples.len() >= 1_600);
+        let started = std::time::Instant::now();
+        let leading_silence_ms = std::env::var("ASR_TEST_LEADING_SILENCE_MS")
+            .map(|value| value.parse::<u32>().expect("valid padding milliseconds"))
+            .unwrap_or(0);
+        let engine = AsrEngine::new(&crate::config::AsrRuntimeConfig {
+            model_dir: model_dir.clone(),
+            num_threads: 3,
+            model_family: std::env::var("ASR_TEST_MODEL_FAMILY").ok(),
+            leading_silence_ms,
+            remove_tokens: vec!["<unk>".to_string()],
+        })
+        .expect("load actual model");
+        println!(
+            "model={model_dir}, load_ms={}",
+            started.elapsed().as_millis()
+        );
+        let mut timings = Vec::new();
+        let mut transcript = String::new();
+        for iteration in 0..6 {
+            let started = std::time::Instant::now();
+            transcript = engine.transcribe_16k_mono(&samples);
+            let elapsed = started.elapsed().as_millis();
+            assert!(!transcript.is_empty(), "expected speech in trial audio");
+            assert!(!transcript.contains("<unk>"));
+            if iteration > 0 {
+                timings.push(elapsed);
+            }
+        }
+        timings.sort();
+        println!(
+            "audio_ms={}, median_decode_ms={}, transcript={transcript}",
+            samples.len() / 16,
+            timings[2]
+        );
+    }
 
     #[test]
     fn dispatch_gate_rejects_insufficient_voiced_ticks() {

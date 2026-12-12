@@ -13,11 +13,16 @@ user_per_hour = 20
 guild_per_hour = 100
 
 [asr]
-model_dir = "models/sherpa-onnx-moonshine-base-en-int8"
-# Only needed for single-file model.onnx families that cannot be inferred.
-# One of: paraformer, sense_voice, nemo_ctc, zipformer_ctc, tdnn
-# model_family = "nemo_ctc"
+# See USAGE.md for the download command and other models.
+model_dir = "models/Underdog-Bark-3.0-Plus-sherpa-onnx"
+# Optional family hint for single-file models, or to skip transducer metadata detection.
+# One of: paraformer, sense_voice, nemo_ctc, nemo_transducer, zipformer_ctc, tdnn
+model_family = "nemo_transducer"
 num_threads = 3
+# Input padding and output tokens to remove, as recommended for Bark Plus.
+# Remove these and model_family when switching to another model.
+leading_silence_ms = 250
+remove_tokens = ["<unk>"]
 
 [audio]
 enable_denoiser = false

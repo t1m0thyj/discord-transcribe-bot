@@ -14,15 +14,39 @@ When the default `config.toml` is missing, starting the bot performs the same in
 
 ## Suggested Models
 
-Run `transcribe-bot download owner/repo` for a model below. It displays Hub information, asks before downloading, and verifies the downloaded layout. When `hf` is missing, it prints the `pip` installation command. Set `[asr].model_dir` to the downloaded `models/repo` directory, then run `transcribe-bot doctor`.
+Run `transcribe-bot download owner/repo` for a model below. It displays Hub information, asks before downloading, and verifies the downloaded layout. When `hf` is missing, it prints the `pip` installation command. Set `[asr].model_dir` to the downloaded `models/repo` directory, then run `transcribe-bot doctor`. Underdog Bark Plus, the default, has its own [download command and settings](#underdog-bark-plus).
 
 | Model | Rank | Approx. download | Notes |
 | --- | --- | ---: | --- |
 | [Moonshine Base EN INT8](https://huggingface.co/csukuangfj/sherpa-onnx-moonshine-base-en-int8) | Light | 274 MiB | Use when system resources are limited. |
 | [Whisper Base EN](https://huggingface.co/csukuangfj/sherpa-onnx-whisper-base.en) | Medium | 432 MiB | English-only Whisper baseline. |
-| [Nemo Parakeet TDT 0.6B v2 INT8](https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8) | Medium | 631 MiB | Recommended starting point for most systems. |
+| [Nemo Parakeet TDT 0.6B v2 INT8](https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8) | Medium | 631 MiB | Alternative to Bark Plus; stronger on clean, read speech. |
+| [Underdog Bark 3.0 Plus INT8](https://huggingface.co/velddev/Underdog-Bark-3.0-Plus-sherpa-onnx) | Medium | 653 MiB | Recommended starting point for most systems. English only; unofficial NeMo conversion. |
 | [Qwen3 ASR 0.6B INT8](https://huggingface.co/csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25) | Heavy | 954 MiB | Higher-capacity ASR model. |
 | [Whisper Distil Medium EN](https://huggingface.co/csukuangfj/sherpa-onnx-whisper-distil-medium.en) | Heavy | 2.0 GiB | Largest bundled option. |
+
+### Underdog Bark Plus
+
+```bash
+hf download velddev/Underdog-Bark-3.0-Plus-sherpa-onnx --local-dir models/Underdog-Bark-3.0-Plus-sherpa-onnx --include "*.int8.onnx" --include tokens.txt --include LICENSE --include NOTICE --include README.md
+```
+
+This uses the Hugging Face CLI to download only the int8 ONNX files, tokens, model card, and licence notices, avoiding the repository's full-precision weights. The generic `transcribe-bot download` command downloads the entire repository.
+
+New `config.toml` files already contain these values. For an existing one, set them in its `[asr]` section:
+
+```toml
+[asr]
+model_dir = "models/Underdog-Bark-3.0-Plus-sherpa-onnx"
+model_family = "nemo_transducer"
+num_threads = 3
+leading_silence_ms = 250
+remove_tokens = ["<unk>"]
+```
+
+The directory can have any name. `model_family = "nemo_transducer"` explicitly selects the backend and skips sherpa's extra metadata-detection load. `leading_silence_ms` adds the model's recommended input padding; it does not add an endpoint wait. `remove_tokens` removes the listed literal tokens from decoded text. These are general ASR options, defaulting to zero padding and no token removal. Plus preserves fillers and repetitions.
+
+Run `transcribe-bot doctor` and restart the bot to apply the change. To use a different model, set its `model_dir`, remove `model_family`, `leading_silence_ms`, and `remove_tokens`, and restart again.
 
 ## Discord setup
 

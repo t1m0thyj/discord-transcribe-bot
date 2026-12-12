@@ -37,6 +37,8 @@ pub struct AsrRuntimeConfig {
     pub model_dir: String,
     pub model_family: Option<String>,
     pub num_threads: i32,
+    pub leading_silence_ms: u32,
+    pub remove_tokens: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -212,6 +214,8 @@ struct AsrSection {
     model_dir: Option<String>,
     model_family: Option<String>,
     num_threads: Option<i32>,
+    leading_silence_ms: Option<u32>,
+    remove_tokens: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -269,6 +273,10 @@ fn resolve_asr_runtime_config(
         model_dir,
         model_family: section.and_then(|asr| asr.model_family.clone()),
         num_threads,
+        leading_silence_ms: section.and_then(|asr| asr.leading_silence_ms).unwrap_or(0),
+        remove_tokens: section
+            .and_then(|asr| asr.remove_tokens.clone())
+            .unwrap_or_default(),
     })
 }
 
@@ -492,6 +500,7 @@ mod tests {
             model_dir: Some("models/test".to_string()),
             model_family: None,
             num_threads: Some(99),
+            ..AsrSection::default()
         };
         assert_eq!(
             resolve_asr_runtime_config(Some(&high), 4)
@@ -510,6 +519,28 @@ mod tests {
                 .num_threads,
             2
         );
+    }
+
+    #[test]
+    fn asr_preprocessing_is_opt_in_and_independent_of_model_name() {
+        let section: AsrSection = toml::from_str(
+            r#"
+            model_dir = "models/custom-model"
+            leading_silence_ms = 250
+            remove_tokens = ["<unk>", "<noise>"]
+        "#,
+        )
+        .unwrap();
+        let configured = resolve_asr_runtime_config(Some(&section), 4).unwrap();
+        assert_eq!(configured.leading_silence_ms, 250);
+        assert_eq!(configured.remove_tokens, ["<unk>", "<noise>"]);
+        let defaults = AsrSection {
+            model_dir: Some("models/custom-model".to_string()),
+            ..AsrSection::default()
+        };
+        let configured = resolve_asr_runtime_config(Some(&defaults), 4).unwrap();
+        assert_eq!(configured.leading_silence_ms, 0);
+        assert!(configured.remove_tokens.is_empty());
     }
 
     #[test]

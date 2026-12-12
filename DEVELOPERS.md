@@ -15,6 +15,14 @@ cargo test --locked
 
 The unit tests cover configuration, audio segmentation, DSP helpers, decode-queue behavior, model-layout detection, transcript persistence, export formatting, and AI response parsing. They do not require a Discord connection, an ASR model, or AI credentials.
 
+For an optional local ASR smoke test, set `ASR_TEST_MODEL_DIR` to a downloaded model directory and `ASR_TEST_PCM_PATH` to a 16 kHz mono audio file containing little-endian float32 samples (raw PCM, without a WAV header), then run:
+
+```bash
+cargo test --locked trial_local_asr_model -- --ignored --nocapture
+```
+
+It loads the real Rust ASR engine with three threads and `<unk>` token removal, checks that the clip produces nonempty text without those tokens, and prints model load time, the median of five decodes after one warmup, and the transcript. Set `ASR_TEST_LEADING_SILENCE_MS` to the model's recommended padding (250 for Bark Plus; defaults to 0) and optionally `ASR_TEST_MODEL_FAMILY` to its family hint (`nemo_transducer` for Bark Plus). Use the same audio file when comparing models; timings are a local smoke test, not an accuracy benchmark.
+
 ## Debug logging
 
 Set `[debug].log_live_transcript = true` in `config.toml` to log finalized utterances. Enable debug logs when running the bot:

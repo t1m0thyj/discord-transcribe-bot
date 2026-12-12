@@ -16,6 +16,7 @@ enum ForcedFamily {
     Paraformer,
     SenseVoice,
     NemoCtc,
+    NemoTransducer,
     ZipformerCtc,
     Tdnn,
 }
@@ -26,6 +27,7 @@ impl ForcedFamily {
             "paraformer" => Some(Self::Paraformer),
             "sense_voice" | "sensevoice" => Some(Self::SenseVoice),
             "nemo_ctc" | "nemoctc" => Some(Self::NemoCtc),
+            "nemo_transducer" => Some(Self::NemoTransducer),
             "zipformer_ctc" | "zipformerctc" => Some(Self::ZipformerCtc),
             "tdnn" => Some(Self::Tdnn),
             _ => None,
@@ -69,6 +71,11 @@ pub(super) fn configure_model(
     // In particular, qwen3_asr (conv_frontend + tokenizer/) must run before whisper,
     // because whisper matching only looks for encoder/decoder style names.
     if let Some(label) = try_transducer(cfg, model_base) {
+        if forced_family_hint.and_then(ForcedFamily::from_hint)
+            == Some(ForcedFamily::NemoTransducer)
+        {
+            cfg.model_config.model_type = Some("nemo_transducer".to_string());
+        }
         return Ok(label);
     }
     if let Some(label) = try_moonshine(cfg, model_base) {
@@ -330,6 +337,9 @@ fn try_single_file_family(
     let tokens_str = Some(tokens.to_string_lossy().to_string());
 
     let label = match family {
+        ForcedFamily::NemoTransducer => {
+            anyhow::bail!("nemo_transducer requires encoder, decoder, joiner, and tokens files")
+        }
         ForcedFamily::Paraformer => {
             cfg.model_config.paraformer = OfflineParaformerModelConfig { model: model_str };
             "paraformer"
@@ -489,6 +499,41 @@ mod tests {
             cfg.model_config.model_type.as_deref(),
             Some("nemo_transducer")
         );
+    }
+
+    #[test]
+    fn transducer_family_override_does_not_require_a_directory_name_hint() {
+        let dir = test_temp_dir("custom-model");
+        write_files(
+            dir.path(),
+            &[
+                "encoder.onnx",
+                "encoder.int8.onnx",
+                "decoder.onnx",
+                "decoder.int8.onnx",
+                "joiner.onnx",
+                "joiner.int8.onnx",
+                "tokens.txt",
+            ],
+        );
+        let mut cfg = OfflineRecognizerConfig::default();
+        assert_eq!(
+            configure_model(&mut cfg, dir.path(), None).unwrap(),
+            "transducer (Zipformer / NeMo Parakeet-style)"
+        );
+        assert_eq!(cfg.model_config.model_type, None);
+        configure_model(&mut cfg, dir.path(), Some("nemo_transducer")).unwrap();
+        assert_eq!(
+            cfg.model_config.model_type.as_deref(),
+            Some("nemo_transducer")
+        );
+        for path in [
+            cfg.model_config.transducer.encoder,
+            cfg.model_config.transducer.decoder,
+            cfg.model_config.transducer.joiner,
+        ] {
+            assert!(path.unwrap().ends_with(".int8.onnx"));
+        }
     }
 
     #[test]

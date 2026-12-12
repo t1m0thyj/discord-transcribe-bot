@@ -142,11 +142,7 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(cfg: AppConfig) -> anyhow::Result<Self> {
-        let asr = Arc::new(AsrEngine::new(
-            &cfg.asr.model_dir,
-            cfg.asr.num_threads,
-            cfg.asr.model_family.as_deref(),
-        )?);
+        let asr = Arc::new(AsrEngine::new(&cfg.asr)?);
         let ai = Arc::new(AiClient::new(
             cfg.ai.provider.clone(),
             cfg.ai.request_timeout,
