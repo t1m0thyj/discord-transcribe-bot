@@ -13,13 +13,10 @@ use super::journal::transcript_writer_loop;
 use super::{AppState, CallSession, GuildRuntime, Utterance};
 
 mod finalize;
-mod watchdog;
 
 pub use finalize::{finalize_call_for_guild, maybe_finalize_on_empty_voice_channel};
-pub use watchdog::{
-    attach_voice_handlers, attach_voice_mapping_handlers, receive_watchdog,
-    VoiceHandlerAttachContext,
-};
+use crate::asr::{SessionAudio, SessionAudioConfig, TICK};
+use crate::voice::VoiceEvent;
 
 const TRANSCRIPT_ATTACHMENT_MAX_BYTES: u64 = 10 * 1024 * 1024;
 
@@ -41,27 +38,14 @@ pub(super) async fn start_call_session(
         anyhow::bail!("an active call session already exists for this guild");
     }
 
-    let manager = songbird::get(ctx)
+    let voice_events = state
+        .voice
+        .join(ctx.shard.clone(), guild_id, voice_channel)
         .await
-        .context("songbird voice manager unavailable")?
-        .clone();
-
-    if manager.get(guild_id).is_some() {
-        manager
-            .remove(guild_id)
-            .await
-            .context("failed to clear previous voice call before joining")?;
-    }
+        .context("failed to join voice channel")?;
 
     let (utterance_tx, utterance_rx) = mpsc::channel::<Utterance>(1024);
     let runtime = Arc::new(GuildRuntime::new(utterance_tx.clone()));
-
-    let call_lock = manager.get_or_insert(guild_id);
-    attach_voice_mapping_handlers(state, guild_id, &call_lock, &runtime).await;
-    let call_lock = manager
-        .join(guild_id, voice_channel)
-        .await
-        .context("failed to join voice channel")?;
 
     let session_started_at = Utc::now();
     let local_dir = PathBuf::from("transcripts");
@@ -104,28 +88,75 @@ pub(super) async fn start_call_session(
         }
     });
 
-    attach_voice_handlers(
-        state,
-        VoiceHandlerAttachContext {
-            http: Arc::clone(&ctx.http),
-            guild_id,
-            text_channel,
-            voice_channel,
-            call_lock: Arc::clone(&call_lock),
-            runtime: Arc::clone(&runtime),
-        },
-    )
-    .await;
-
-    tokio::spawn(receive_watchdog(
+    let audio = SessionAudio::new(SessionAudioConfig {
+        http: Arc::clone(&ctx.http),
+        text_channel,
+        voice_channel,
+        guild_id,
+        runtime: Arc::clone(&runtime),
+        streams: Arc::clone(&state.streams),
+        enable_denoiser: state.enable_denoiser,
+        asr: Arc::clone(&state.asr),
+        live_transcript_debug: state.live_transcript_debug,
+        silence_ticks_threshold: state.endpoint_silence_ticks,
+        rolling_ingest_max_ms: state.rolling_ingest_max_ms,
+        rolling_ingest_context_ms: state.rolling_ingest_context_ms,
+    });
+    tokio::spawn(run_session_audio(
         ctx.clone(),
         Arc::clone(state),
         guild_id,
-        voice_channel,
         runtime,
+        voice_events,
+        audio,
     ));
 
     Ok(())
+}
+
+/// Feeds voice packets and 20 ms silence ticks into the session's audio ingest
+/// until the call ends. A voice connection that closes on its own (bot kicked,
+/// channel deleted) finalizes the call.
+async fn run_session_audio(
+    ctx: Context,
+    state: Arc<AppState>,
+    guild_id: GuildId,
+    runtime: Arc<GuildRuntime>,
+    mut events: mpsc::UnboundedReceiver<VoiceEvent>,
+    mut audio: SessionAudio,
+) {
+    let mut tick = tokio::time::interval(TICK);
+    loop {
+        let current = state.active_calls.contains_key(&guild_id)
+            && state
+                .guild_runtimes
+                .get(&guild_id)
+                .is_some_and(|entry| Arc::ptr_eq(entry.value(), &runtime));
+        if !current {
+            return;
+        }
+        tokio::select! {
+            event = events.recv() => match event {
+                Some(VoiceEvent::Audio { user_id, opus }) => audio.push_opus(user_id, &opus),
+                Some(VoiceEvent::Status(status)) => {
+                    let closed = status == "destroyed";
+                    *runtime.voice_status.lock().expect("voice status mutex poisoned") = status;
+                    if closed {
+                        tokio::spawn(async move {
+                            if let Err(error) =
+                                finalize::finalize_call_for_voice_closed(&ctx, &state, guild_id, &runtime).await
+                            {
+                                tracing::error!(guild = %guild_id, "failed to finalize call after voice closed: {error:#}");
+                            }
+                        });
+                        return;
+                    }
+                }
+                None => return,
+            },
+            _ = tick.tick() => audio.tick(),
+        }
+    }
 }
 
 pub(crate) async fn maybe_load_thread_context(

@@ -180,7 +180,6 @@ fn decode_rejection_reason(text: &str, audio_secs: f32) -> Option<&'static str> 
 }
 
 pub type Streams = DashMap<(GuildId, UserId), UserStreamState>;
-pub type SsrcMap = DashMap<(GuildId, u32), UserId>;
 
 #[cfg(test)]
 mod tests {

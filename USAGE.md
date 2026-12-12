@@ -193,8 +193,8 @@ The bot stores a JSONL journal locally in `transcripts/` while the call is activ
 
 Speech recognition remains local. `/ask` and optional summaries send up to the most recent 1 MB (1,000,000 UTF-8 bytes) of transcript context to the configured OpenAI-compatible API, which can be local (for example, Ollama) or hosted. The API or selected model may have a smaller context limit.
 
-## Health And Recovery
+## Health
 
-`/status` reports queue depth, ASR work in flight, pending transcript commits, decode failures, real-time factor, decode timing, dropped queued chunks, and unmapped SSRC activity. Use it first when transcription is delayed or missing.
+`/status` reports the voice connection state, voice packets received, Opus decode errors, queue depth, ASR work in flight, pending transcript commits, real-time factor, decode timing, and dropped queued chunks. Use it first when transcription is delayed or missing.
 
-If the bot joins but does not receive usable audio, it attempts voice receive recovery and posts a concise retry status. Session finalization and transcript draining are timeout-bounded; on a drain timeout, export continues with the transcript that was already persisted.
+Voice reconnects are handled automatically by the voice sidecar. If the voice connection closes for good, for example because the bot was disconnected from the channel, the bot posts a notice and finalizes the transcript captured so far. Session finalization and transcript draining are timeout-bounded; on a drain timeout, export continues with the transcript that was already persisted.

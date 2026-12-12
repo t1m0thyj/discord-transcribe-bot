@@ -4,3 +4,6 @@ models
 target
 transcribe-bot-*
 transcripts
+node_modules
+voice-sidecar/voice-sidecar
+voice-sidecar/voice-sidecar.exe

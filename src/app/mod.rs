@@ -1,5 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,12 +15,12 @@ use tokio::sync::mpsc;
 use tokio::sync::RwLock;
 
 use crate::ai::AiClient;
-use crate::asr::{AsrEngine, SsrcMap, Streams};
+use crate::asr::{AsrEngine, Streams};
 use crate::config::{AiRateLimitConfig, AppConfig};
+use crate::voice::Voice;
 
 mod autojoin;
 mod commands;
-pub(crate) mod healthcheck;
 mod journal;
 mod session;
 mod summary;
@@ -88,10 +88,9 @@ pub struct GuildRuntime {
     pub decode_total_ms: AtomicUsize,
     pub decode_queue_wait_total_ms: AtomicUsize,
     pub decode_shed_total: AtomicUsize,
-    pub receive_health: Arc<healthcheck::ReceiveHealth>,
-    pub receive_generation: Arc<AtomicUsize>,
-    pub recovery_needs_rejoin: AtomicBool,
-    pub receive_verification_pending: AtomicBool,
+    pub packets_received: AtomicU64,
+    pub opus_decode_errors: AtomicU64,
+    pub voice_status: std::sync::Mutex<String>,
     pub transcription_started_notified: AtomicBool,
 }
 
@@ -108,10 +107,9 @@ impl GuildRuntime {
             decode_total_ms: AtomicUsize::new(0),
             decode_queue_wait_total_ms: AtomicUsize::new(0),
             decode_shed_total: AtomicUsize::new(0),
-            receive_health: Arc::new(healthcheck::ReceiveHealth::default()),
-            receive_generation: Arc::new(AtomicUsize::new(0)),
-            recovery_needs_rejoin: AtomicBool::new(false),
-            receive_verification_pending: AtomicBool::new(false),
+            packets_received: AtomicU64::new(0),
+            opus_decode_errors: AtomicU64::new(0),
+            voice_status: std::sync::Mutex::new("ready".to_string()),
             transcription_started_notified: AtomicBool::new(false),
         }
     }
@@ -139,13 +137,13 @@ pub struct AppState {
     pub post_call_summary_post_in_thread: bool,
     pub post_call_summary_include_in_markdown: bool,
     pub asr: Arc<AsrEngine>,
-    pub ssrc_to_user: Arc<SsrcMap>,
+    pub voice: Voice,
     pub streams: Arc<Streams>,
     pub guild_runtimes: DashMap<GuildId, Arc<GuildRuntime>>,
 }
 
 impl AppState {
-    pub fn new(cfg: AppConfig) -> anyhow::Result<Self> {
+    pub fn new(cfg: AppConfig, voice: Voice) -> anyhow::Result<Self> {
         let asr = Arc::new(AsrEngine::new(
             &cfg.asr.model_dir,
             cfg.asr.num_threads,
@@ -188,7 +186,7 @@ impl AppState {
             post_call_summary_post_in_thread: cfg.summary.post_in_thread,
             post_call_summary_include_in_markdown: cfg.summary.include_in_markdown,
             asr,
-            ssrc_to_user: Arc::new(DashMap::new()),
+            voice,
             streams: Arc::new(DashMap::new()),
             guild_runtimes: DashMap::new(),
         })

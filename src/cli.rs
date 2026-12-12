@@ -219,6 +219,14 @@ pub(crate) async fn run_doctor() -> anyhow::Result<()> {
         }
     };
 
+    match crate::voice::sidecar_path() {
+        Ok(path) => println!("ok: voice sidecar: {}", path.display()),
+        Err(error) => {
+            println!("error: voice sidecar: {error:#}");
+            failures.push("voice sidecar".to_string());
+        }
+    }
+
     if let Some(cfg) = cfg {
         check_model(&cfg, &mut failures);
         check_ai_provider(&cfg, &mut failures).await;

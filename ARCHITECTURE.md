@@ -15,14 +15,12 @@ This document describes the implemented runtime, its durability boundaries, and 
 ```mermaid
 flowchart TD
 	Join["/join or autojoin"] --> Start["Create CallSession and JSONL journal"]
-	Start --> Attach["Join Songbird call and attach handlers"]
-	Attach --> Watchdogs["Start receive watchdogs"]
+	Start --> Attach["Join voice through the sidecar"]
 
-	Discord["Discord voice tick"] --> Ssrc{"SSRC mapped to user?"}
-	Ssrc -- "No" --> PreMap["Bounded pre-map PCM buffer"]
-	PreMap --> MapEvent["Speaking-state update maps SSRC"]
-	MapEvent --> Ingest
-	Ssrc -- "Yes" --> Ingest["Per-user ingest frontend"]
+	Sidecar["voice-sidecar: decrypted Opus per user"] --> Opus["Per-user Opus decode, 48 kHz stereo"]
+	Opus --> Ingest["Per-user ingest frontend"]
+	Tick["20 ms tick"] --> Silence["Advance silence for users not speaking"]
+	Silence --> Segment
 
 	Ingest --> Downmix["Stereo downmix and high-pass filter"]
 	Downmix --> Denoise["Optional denoiser and bypass hysteresis"]
@@ -55,6 +53,10 @@ flowchart TD
 
 The queue is global across guilds, bounded to eight chunks, and intentionally sheds the oldest queued item when full. This caps memory and latency growth at the cost of missing audio under sustained overload.
 
+## Voice Connection
+
+Discord voice runs in `voice-sidecar`, a small @discordjs/voice program compiled into a standalone executable with Bun. The bot keeps its single Discord gateway connection and relays the voice credentials to the sidecar, and the sidecar handles the voice gateway (v8, with buffered resume), UDP, transport decryption, and DAVE end-to-end decryption. The two processes exchange newline-delimited JSON over stdio; see `voice-sidecar/index.mjs` for the protocol. The sidecar exits when the bot exits, and the bot exits if the sidecar stops.
+
 ## Audio And Transcription
 
 - Per-user ingest frontend combines DSP/VAD state + rolling buffer.
@@ -74,16 +76,14 @@ The queue is global across guilds, bounded to eight chunks, and intentionally sh
 ## State Ownership
 
 - `CallSession`: active transcript, Discord channel IDs, timestamps, and JSONL path.
-- `GuildRuntime`: utterance sender, health counters, recovery coordination, and decode state.
+- `GuildRuntime`: utterance sender, voice connection status, packet counters, and decode state.
 - `UserStreamState`: per-user DSP/VAD state and rolling PCM buffer.
-- `SsrcMap`: guild and SSRC to Discord-user mapping.
 - `ThreadContext`: cached exported transcript and bounded Q&A turn history.
 
 ## Failure Handling And Observability
 
-- Startup and steady-state watchdogs attempt to recover a voice receive path that joins successfully but produces no usable audio.
-- Unknown SSRC PCM is retained briefly and within a fixed bound until a speaking-state mapping arrives.
-- Resample failures, ASR errors, journal failures, queue shedding, and unmapped SSRC activity are logged and reflected in `/status` counters.
+- Voice reconnection is handled by @discordjs/voice. If the voice connection closes for good (the bot is kicked or the channel is deleted), the call is finalized.
+- Opus decode failures, resample failures, ASR errors, journal failures, and queue shedding are logged; voice and decode counters are reflected in `/status`.
 - A poisoned decode-queue mutex is recovered rather than crashing the worker.
 - Journal write failures are logged; later queued records continue to be processed, but the failed utterance is not durable.
 
@@ -105,12 +105,14 @@ Before normal startup, the CLI handles `init`, `doctor`, and help requests. `ini
 - `src/cli.rs`: startup command parsing, template initialization, and local preflight checks.
 - `src/config.rs`: `.env`, TOML, and runtime configuration resolution.
 - `src/ai/`: AI client facade and prompt construction (`mod.rs`), OpenAI-compatible HTTP transport (`openai.rs`), and SSE parsing (`stream.rs`).
-- `src/asr/audio.rs`: Songbird voice receive, SSRC handling, segmentation, and decode dispatch.
+- `src/voice.rs`: voice sidecar process and gateway relay.
+- `voice-sidecar/index.mjs`: @discordjs/voice connection and per-user Opus receive.
+- `src/asr/audio.rs`: Opus decode, segmentation, and decode dispatch.
 - `src/asr/frontend.rs`: downmix, high-pass, denoise bypass, resampling, VAD, and preroll.
 - `src/asr/pipeline.rs`: recognizer setup, dispatch gate, tail trim, and stream-state types.
 - `src/asr/models.rs`: model-layout detection and sherpa-onnx recognizer wiring.
 - `src/asr/decoder.rs`: global bounded decode queue and worker.
-- `src/app/`: command handling, sessions, watchdogs, journal, autojoin, export, and thread context.
+- `src/app/`: command handling, sessions, journal, autojoin, export, and thread context.
 
 ## Intentional Limits
 

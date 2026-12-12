@@ -12,17 +12,20 @@ From the directory where the bot should run, download the matching artifact from
 curl -fsSL https://raw.githubusercontent.com/t1m0thyj/discord-transcribe-bot/main/install.sh | sh
 ```
 
-The installer extracts the binary into the current directory and removes the downloaded archive. Run `./transcribe-bot init` there, complete [configuration](#configure-and-run), then start the binary from that directory. On Windows, use `./transcribe-bot.exe`.
+The installer extracts the `transcribe-bot` and `voice-sidecar` binaries into the current directory and removes the downloaded archive. Run `./transcribe-bot init` there, complete [configuration](#configure-and-run), then start the binary from that directory. On Windows, use `./transcribe-bot.exe`.
 
 > **Note:** On Linux, the installer restarts the bot if it is running as a systemd user service, so the updated binary takes effect.
 
 ### Build from source
 
-Install a current Rust toolchain, then build:
+Install a current Rust toolchain and [Bun](https://bun.sh), then build the bot and its voice sidecar:
 
 ```bash
 cargo build --release
+cd voice-sidecar && bun install && bun run build
 ```
+
+Keep the `voice-sidecar` executable next to the `transcribe-bot` binary, or run the bot from the source checkout, where it finds `voice-sidecar/voice-sidecar`.
 
 On Windows, use the Visual Studio Build Tools C++ workload. The workspace includes VS Code build and test tasks for that environment.
 
@@ -53,13 +56,14 @@ The optional `/autojoin` command marks a voice channel to begin transcription wh
 
 ## Technology
 
-- Rust, Tokio, Serenity, and Songbird for the Discord bot and voice receive path.
+- Rust, Tokio, and Serenity for the Discord bot.
+- @discordjs/voice, compiled with Bun into a `voice-sidecar` executable, for the voice connection and DAVE end-to-end decryption.
 - sherpa-onnx for local speech recognition.
 - An OpenAI-compatible API for optional transcript Q&A and summaries, such as Gemini, OpenRouter, or Ollama.
 - Append-only JSONL journals and Markdown exports for durable call transcripts.
 
 ## Further Reading
 
-- [Usage guide](USAGE.md): Discord OAuth setup, permissions, commands, autojoin, recovery, and call lifecycle.
+- [Usage guide](USAGE.md): Discord OAuth setup, permissions, commands, autojoin, health, and call lifecycle.
 - [Developer guide](DEVELOPERS.md): debug logging and transcript format.
 - [Architecture](ARCHITECTURE.md): audio pipeline, persistence, runtime state, and source map.

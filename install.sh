@@ -62,12 +62,15 @@ else
 fi
 
 binary="./transcribe-bot"
+sidecar="./voice-sidecar"
 if [ "$platform_os" = "windows" ]; then
     binary="$binary.exe"
+    sidecar="$sidecar.exe"
 fi
 
 [ -f "$binary" ] || fail "artifact did not contain the expected $binary binary"
-chmod +x "$binary" 2>/dev/null || true
+[ -f "$sidecar" ] || fail "artifact did not contain the expected $sidecar binary"
+chmod +x "$binary" "$sidecar" 2>/dev/null || true
 
 printf 'Installed %s in %s\n' "$binary" "$PWD"
 if [ "$platform_os" = "linux" ] \

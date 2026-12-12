@@ -1,42 +1,37 @@
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use anyhow::Context as _;
-use serenity::all::{CreateAttachment, CreateMessage, GuildId, VoiceState};
+use serenity::all::{CreateAttachment, CreateMessage, GuildId, UserId, VoiceState};
 use serenity::prelude::Context;
 
-use super::super::{AppState, GuildRuntime};
+use super::super::{AppState, GuildRuntime, Utterance};
 use crate::app::journal::{load_persisted_transcript, prune_old_transcripts};
 use crate::app::summary;
-use crate::asr::clear_unknown_ssrc_audio_for_guild;
+use crate::asr::{should_dispatch_chunk, transcribe_mono_pcm, trim_finalize_tail, Streams};
 
 pub async fn finalize_call_for_guild(
     ctx: &Context,
     state: &Arc<AppState>,
     guild_id: GuildId,
 ) -> anyhow::Result<()> {
-    finalize_call_for_guild_if_current(ctx, state, guild_id, None, None, false, None).await
+    finalize_call_for_guild_if_current(ctx, state, guild_id, None, None, None).await
 }
 
-pub(super) async fn finalize_call_for_receive_failure(
+pub(super) async fn finalize_call_for_voice_closed(
     ctx: &Context,
     state: &Arc<AppState>,
     guild_id: GuildId,
     expected_runtime: &Arc<GuildRuntime>,
-    attempts: u32,
 ) -> anyhow::Result<()> {
-    let notice = format!(
-        "Voice receive could not be recovered after {attempts} attempts, so transcription stopped. The transcript captured so far is being finalized."
-    );
+    let notice = "The voice connection closed, so transcription stopped. The transcript captured so far is being finalized.".to_string();
     finalize_call_for_guild_if_current(
         ctx,
         state,
         guild_id,
         None,
         Some(expected_runtime),
-        true,
         Some(notice),
     )
     .await
@@ -48,7 +43,6 @@ async fn finalize_call_for_guild_if_current(
     guild_id: GuildId,
     expected_session: Option<&Arc<tokio::sync::RwLock<super::super::CallSession>>>,
     expected_runtime: Option<&Arc<GuildRuntime>>,
-    best_effort_voice_remove: bool,
     end_notice: Option<String>,
 ) -> anyhow::Result<()> {
     let session_start_lock = state
@@ -91,33 +85,7 @@ async fn finalize_call_for_guild_if_current(
         }
     }
 
-    let manager = songbird::get(ctx)
-        .await
-        .context("songbird voice manager unavailable")?
-        .clone();
-    match tokio::time::timeout(Duration::from_secs(25), manager.remove(guild_id)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) if manager.get(guild_id).is_some() && !best_effort_voice_remove => {
-            return Err(error.into());
-        }
-        Ok(Err(error)) if manager.get(guild_id).is_some() => {
-            tracing::warn!(guild = %guild_id,
-                "voice remove failed while ending unrecoverable session; detaching transcription state: {error:#}");
-        }
-        Ok(Err(error)) => {
-            tracing::warn!(guild = %guild_id, "voice remove failed after call disappeared: {error:#}")
-        }
-        Err(_) if manager.get(guild_id).is_some() && !best_effort_voice_remove => {
-            anyhow::bail!("voice remove during finalize timed out")
-        }
-        Err(_) if manager.get(guild_id).is_some() => {
-            tracing::warn!(guild = %guild_id,
-                "voice remove timed out while ending unrecoverable session; detaching transcription state");
-        }
-        Err(_) => {
-            tracing::warn!(guild = %guild_id, "voice remove timed out after call disappeared")
-        }
-    }
+    state.voice.leave(guild_id).await;
 
     let Some((_gid, session_lock)) = state.active_calls.remove(&guild_id) else {
         return Ok(());
@@ -128,20 +96,8 @@ async fn finalize_call_for_guild_if_current(
         .get(&guild_id)
         .map(|entry| Arc::clone(entry.value()));
     if let Some(runtime) = &runtime {
-        runtime.receive_generation.fetch_add(1, Ordering::SeqCst);
-        super::watchdog::detach_and_transcribe_buffers(state, guild_id, runtime);
+        detach_and_transcribe_buffers(state, guild_id, runtime);
     }
-
-    for key in state
-        .ssrc_to_user
-        .iter()
-        .map(|e| *e.key())
-        .filter(|(g, _)| *g == guild_id)
-        .collect::<Vec<_>>()
-    {
-        state.ssrc_to_user.remove(&key);
-    }
-    clear_unknown_ssrc_audio_for_guild(guild_id);
 
     for key in state
         .streams
@@ -335,10 +291,99 @@ pub async fn maybe_finalize_on_empty_voice_channel(
         guild_id,
         Some(&session_lock),
         None,
-        false,
         None,
     )
     .await?;
 
     Ok(())
+}
+
+pub(super) fn detach_and_transcribe_buffers(
+    state: &Arc<AppState>,
+    guild_id: GuildId,
+    runtime: &Arc<GuildRuntime>,
+) {
+    for buffered in detach_audio_buffers(&state.streams, guild_id) {
+        let user_id = buffered.user_id;
+        let mut pcm = buffered.pcm;
+        trim_finalize_tail(&mut pcm, buffered.silent_ticks);
+        if let Err(rejection) =
+            should_dispatch_chunk(&pcm, buffered.voiced_ticks, buffered.noise_rms)
+        {
+            tracing::debug!(guild = %guild_id, user = %user_id, reason = rejection.reason,
+                "recovery tail did not pass speech gate");
+            continue;
+        }
+        let start_ts = buffered.utterance_start.unwrap_or_else(Instant::now);
+        let runtime = Arc::clone(runtime);
+        let asr = Arc::clone(&state.asr);
+        runtime
+            .transcription_inflight
+            .fetch_add(1, Ordering::SeqCst);
+        tokio::spawn(async move {
+            match transcribe_mono_pcm(asr, pcm).await {
+                Ok(Some(text)) => {
+                    runtime
+                        .transcript_pending_commits
+                        .fetch_add(1, Ordering::SeqCst);
+                    if runtime
+                        .utterance_tx
+                        .send(Utterance {
+                            user_id,
+                            start_ts,
+                            text,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        runtime
+                            .transcript_pending_commits
+                            .fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => tracing::warn!(guild = %guild_id, user = %user_id,
+                    "recovery tail transcription failed: {error:#}"),
+            }
+            runtime
+                .transcription_inflight
+                .fetch_sub(1, Ordering::SeqCst);
+        });
+    }
+}
+
+struct DetachedAudioBuffer {
+    user_id: UserId,
+    pcm: Vec<f32>,
+    silent_ticks: u32,
+    voiced_ticks: u32,
+    utterance_start: Option<Instant>,
+    noise_rms: f32,
+}
+
+fn detach_audio_buffers(streams: &Streams, guild_id: GuildId) -> Vec<DetachedAudioBuffer> {
+    let keys: Vec<(GuildId, UserId)> = streams
+        .iter()
+        .map(|e| *e.key())
+        .filter(|(g, _)| *g == guild_id)
+        .collect();
+    let mut detached = Vec::with_capacity(keys.len());
+    for key in keys {
+        let Some((_key, mut stream)) = streams.remove(&key) else {
+            continue;
+        };
+        let pcm = std::mem::take(&mut stream.buffer.pcm);
+        if pcm.is_empty() {
+            continue;
+        }
+        detached.push(DetachedAudioBuffer {
+            user_id: key.1,
+            pcm,
+            silent_ticks: stream.buffer.silent_ticks,
+            voiced_ticks: stream.buffer.voiced_ticks,
+            utterance_start: stream.buffer.utterance_start,
+            noise_rms: stream.frontend.noise_rms_ema(),
+        });
+    }
+    detached
 }

@@ -1,24 +1,26 @@
-use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use serenity::all::{GuildId, UserId};
+use opus2::{Channels, Decoder as OpusDecoder};
+use serenity::all::{ChannelId, GuildId, UserId};
 use serenity::http::Http;
-use songbird::events::context_data::DisconnectReason;
-use songbird::events::{Event, EventContext, EventHandler as VoiceEventHandler};
 
-use crate::app::healthcheck::ReceiveHealth;
 use crate::app::GuildRuntime;
 
 use super::decoder::{queue_decode_job, DecodeJob};
 use super::frontend::{compute_rms, ProcessedSpeechChunk};
 use super::pipeline::{
-    should_dispatch_chunk, trim_finalize_tail, AsrEngine, SsrcMap, Streams, UserAudioBuffer,
+    should_dispatch_chunk, trim_finalize_tail, AsrEngine, Streams, UserAudioBuffer,
 };
 
-const UNKNOWN_SSRC_MAX_TRACKED: usize = 8;
-const UNKNOWN_SSRC_MAX_SAMPLES: usize = 96_000;
-const UNKNOWN_SSRC_RETENTION: Duration = Duration::from_secs(1);
+pub use super::decoder::{decode_queue_capacity, decode_queue_depth};
+
+/// Interval at which silence advances for users who are not sending speech.
+pub const TICK: Duration = Duration::from_millis(20);
+/// Largest decoded Opus frame: 120 ms of 48 kHz stereo.
+const MAX_OPUS_FRAME_SAMPLES: usize = 5_760 * 2;
 
 #[derive(Clone, Copy)]
 struct IngestParams {
@@ -42,136 +44,31 @@ enum IngestOutcome {
     },
 }
 
-pub struct SpeakingUpdateHandler {
-    pub guild_id: GuildId,
-    pub ssrc_to_user: Arc<SsrcMap>,
-    pub health: Arc<ReceiveHealth>,
-    pub generation: Arc<std::sync::atomic::AtomicUsize>,
-    pub expected_generation: usize,
+/// Per-call audio ingest: decodes each user's Opus packets, runs the speech
+/// frontend, and dispatches finished utterances to the decode queue.
+pub struct SessionAudio {
+    http: Arc<Http>,
+    text_channel: ChannelId,
+    voice_channel: ChannelId,
+    guild_id: GuildId,
+    runtime: Arc<GuildRuntime>,
+    streams: Arc<Streams>,
+    enable_denoiser: bool,
+    asr: Arc<AsrEngine>,
+    live_transcript_debug: bool,
+    silence_ticks_threshold: u32,
+    rolling_ingest_max_ms: u64,
+    rolling_ingest_context_ms: u64,
+    decoders: HashMap<UserId, OpusDecoder>,
+    speaking_since_tick: HashSet<UserId>,
 }
 
-pub struct DriverHealthHandler {
-    pub health: Arc<ReceiveHealth>,
-    pub generation: Arc<std::sync::atomic::AtomicUsize>,
-    pub expected_generation: usize,
-}
-
-#[serenity::async_trait]
-impl VoiceEventHandler for DriverHealthHandler {
-    async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
-        if self.generation.load(std::sync::atomic::Ordering::SeqCst) != self.expected_generation {
-            return None;
-        }
-        match ctx {
-            EventContext::DriverDisconnect(disconnect) => {
-                if disconnect.reason.is_some_and(|reason| {
-                    !matches!(
-                        reason,
-                        DisconnectReason::Requested | DisconnectReason::AttemptDiscarded
-                    )
-                }) {
-                    self.health.set_driver_disconnected(true);
-                }
-            }
-            EventContext::DriverReconnect(_) | EventContext::DriverConnect(_) => {
-                self.health.set_driver_disconnected(false);
-            }
-            _ => {}
-        }
-        None
-    }
-}
-
-pub struct RtpPacketHandler {
-    pub runtime: Arc<GuildRuntime>,
-    pub generation: usize,
-}
-
-#[serenity::async_trait]
-impl VoiceEventHandler for RtpPacketHandler {
-    async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
-        if self
-            .runtime
-            .receive_generation
-            .load(std::sync::atomic::Ordering::SeqCst)
-            != self.generation
-        {
-            return None;
-        }
-        if let EventContext::RtpPacket(packet) = ctx {
-            self.runtime.receive_health.packet(packet.rtp().get_ssrc());
-        }
-        None
-    }
-}
-
-#[serenity::async_trait]
-impl VoiceEventHandler for SpeakingUpdateHandler {
-    async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
-        if self.generation.load(std::sync::atomic::Ordering::SeqCst) != self.expected_generation {
-            return None;
-        }
-        if let EventContext::SpeakingStateUpdate(speaking) = ctx {
-            self.health
-                .speaking(speaking.ssrc, speaking.speaking.microphone());
-            if let Some(user_id) = speaking.user_id {
-                self.ssrc_to_user
-                    .insert((self.guild_id, speaking.ssrc), UserId::new(user_id.0));
-            }
-        }
-        None
-    }
-}
-
-pub struct ClientDisconnectHandler {
-    pub guild_id: GuildId,
-    pub ssrc_to_user: Arc<SsrcMap>,
-    pub health: Arc<ReceiveHealth>,
-    pub generation: Arc<std::sync::atomic::AtomicUsize>,
-    pub expected_generation: usize,
-}
-
-#[serenity::async_trait]
-impl VoiceEventHandler for ClientDisconnectHandler {
-    async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
-        if self.generation.load(std::sync::atomic::Ordering::SeqCst) != self.expected_generation {
-            return None;
-        }
-        let EventContext::ClientDisconnect(disconnect) = ctx else {
-            return None;
-        };
-
-        let keys: Vec<(GuildId, u32)> = self
-            .ssrc_to_user
-            .iter()
-            .filter_map(|entry| {
-                if entry.key().0 == self.guild_id
-                    && *entry.value() == UserId::new(disconnect.user_id.0)
-                {
-                    Some(*entry.key())
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        for key in keys {
-            self.ssrc_to_user.remove(&key);
-            self.health.forget(key.1);
-        }
-
-        None
-    }
-}
-
-pub struct VoiceTickHandler {
+pub struct SessionAudioConfig {
     pub http: Arc<Http>,
-    pub text_channel: serenity::all::ChannelId,
-    pub voice_channel: serenity::all::ChannelId,
-    pub runtime: Arc<GuildRuntime>,
-    pub generation: usize,
+    pub text_channel: ChannelId,
+    pub voice_channel: ChannelId,
     pub guild_id: GuildId,
-    pub ssrc_to_user: Arc<SsrcMap>,
+    pub runtime: Arc<GuildRuntime>,
     pub streams: Arc<Streams>,
     pub enable_denoiser: bool,
     pub asr: Arc<AsrEngine>,
@@ -181,275 +78,196 @@ pub struct VoiceTickHandler {
     pub rolling_ingest_context_ms: u64,
 }
 
-pub use super::decoder::{decode_queue_capacity, decode_queue_depth};
-
-struct UnknownSsrcAudio {
-    samples: VecDeque<i16>,
-    last_update: Instant,
-}
-
-impl UnknownSsrcAudio {
-    fn new() -> Self {
+impl SessionAudio {
+    pub fn new(config: SessionAudioConfig) -> Self {
         Self {
-            samples: VecDeque::new(),
-            last_update: Instant::now(),
+            http: config.http,
+            text_channel: config.text_channel,
+            voice_channel: config.voice_channel,
+            guild_id: config.guild_id,
+            runtime: config.runtime,
+            streams: config.streams,
+            enable_denoiser: config.enable_denoiser,
+            asr: config.asr,
+            live_transcript_debug: config.live_transcript_debug,
+            silence_ticks_threshold: config.silence_ticks_threshold,
+            rolling_ingest_max_ms: config.rolling_ingest_max_ms,
+            rolling_ingest_context_ms: config.rolling_ingest_context_ms,
+            decoders: HashMap::new(),
+            speaking_since_tick: HashSet::new(),
         }
     }
 
-    fn push(&mut self, decoded: &[i16]) {
-        self.last_update = Instant::now();
-        self.samples.extend(decoded.iter().copied());
-        let overflow = self.samples.len().saturating_sub(UNKNOWN_SSRC_MAX_SAMPLES);
-        if overflow > 0 {
-            self.samples.drain(..overflow);
-        }
-    }
-}
-
-fn unknown_ssrc_buffers() -> &'static Mutex<HashMap<(GuildId, u32), UnknownSsrcAudio>> {
-    static UNKNOWN_SSRC_BUFFERS: OnceLock<Mutex<HashMap<(GuildId, u32), UnknownSsrcAudio>>> =
-        OnceLock::new();
-    UNKNOWN_SSRC_BUFFERS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn push_unknown_ssrc_audio(guild_id: GuildId, ssrc: u32, decoded: &[i16]) {
-    let now = Instant::now();
-    let mut map = unknown_ssrc_buffers()
-        .lock()
-        .expect("unknown ssrc buffer mutex poisoned");
-
-    map.retain(|_, buf| now.saturating_duration_since(buf.last_update) <= UNKNOWN_SSRC_RETENTION);
-
-    if !map.contains_key(&(guild_id, ssrc)) && map.len() >= UNKNOWN_SSRC_MAX_TRACKED {
-        return;
-    }
-
-    let entry = map
-        .entry((guild_id, ssrc))
-        .or_insert_with(UnknownSsrcAudio::new);
-    entry.push(decoded);
-}
-
-fn take_unknown_ssrc_audio(guild_id: GuildId, ssrc: u32) -> Vec<i16> {
-    let mut map = unknown_ssrc_buffers()
-        .lock()
-        .expect("unknown ssrc buffer mutex poisoned");
-    map.remove(&(guild_id, ssrc))
-        .map(|buf| buf.samples.into_iter().collect())
-        .unwrap_or_default()
-}
-
-pub fn clear_unknown_ssrc_audio_for_guild(guild_id: GuildId) {
-    let mut map = unknown_ssrc_buffers()
-        .lock()
-        .expect("unknown ssrc buffer mutex poisoned");
-    map.retain(|(g, _), _| *g != guild_id);
-}
-
-#[serenity::async_trait]
-impl VoiceEventHandler for VoiceTickHandler {
-    async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
-        if self
-            .runtime
-            .receive_generation
-            .load(std::sync::atomic::Ordering::SeqCst)
-            != self.generation
-        {
-            return None;
-        }
-        let EventContext::VoiceTick(tick) = ctx else {
-            return None;
-        };
-
-        let mut currently_speaking = std::collections::HashSet::<UserId>::new();
-        let ingest_params = IngestParams {
+    fn ingest_params(&self) -> IngestParams {
+        IngestParams {
             max_ingest_samples: (self.rolling_ingest_max_ms as usize) * 16,
             keep_context_samples: (self.rolling_ingest_context_ms as usize) * 16,
             silence_ticks_threshold: self.silence_ticks_threshold,
+        }
+    }
+
+    /// Handles one Opus packet from a user.
+    pub fn push_opus(&mut self, user_id: UserId, packet: &[u8]) {
+        self.runtime.packets_received.fetch_add(1, Ordering::Relaxed);
+        let decoder = match self.decoders.entry(user_id) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                match OpusDecoder::new(48_000, Channels::Stereo) {
+                    Ok(decoder) => entry.insert(decoder),
+                    Err(error) => {
+                        tracing::error!(guild = %self.guild_id, "failed to create Opus decoder: {error}");
+                        return;
+                    }
+                }
+            }
         };
-
-        for (ssrc, data) in &tick.speaking {
-            let Some(decoded) = &data.decoded_voice else {
-                continue;
-            };
-
-            let mapped = self.ssrc_to_user.contains_key(&(self.guild_id, *ssrc));
-            self.runtime
-                .receive_health
-                .decoded(*ssrc, mapped, data.packet.is_some());
-
-            let Some(user_id) = self.ssrc_to_user.get(&(self.guild_id, *ssrc)).map(|v| *v) else {
-                push_unknown_ssrc_audio(self.guild_id, *ssrc, decoded);
-                continue;
-            };
-
-            let user_key = (self.guild_id, user_id);
-
-            let mut stream = self.streams.entry(user_key).or_default();
-            let mut replay = take_unknown_ssrc_audio(self.guild_id, *ssrc);
-            let processed = if replay.is_empty() {
-                stream
-                    .frontend
-                    .push_stereo_pcm(decoded, self.enable_denoiser)
-            } else {
-                replay.extend_from_slice(decoded);
-                stream
-                    .frontend
-                    .push_stereo_pcm(&replay, self.enable_denoiser)
-            };
-            if processed.speech_active {
-                currently_speaking.insert(user_id);
+        let mut pcm = vec![0i16; MAX_OPUS_FRAME_SAMPLES];
+        let frames = match decoder.decode(packet, &mut pcm, false) {
+            Ok(frames) => frames,
+            Err(error) => {
+                self.runtime.opus_decode_errors.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(guild = %self.guild_id, user = %user_id, "Opus decode failed: {error}");
+                return;
             }
-            if processed.pcm_16k.is_empty() {
-                continue;
-            }
+        };
+        pcm.truncate(frames * 2);
+        self.push_pcm(user_id, &pcm);
+    }
 
-            if stream.buffer.utterance_start.is_none() && !processed.speech_active {
-                continue;
-            }
+    fn push_pcm(&mut self, user_id: UserId, decoded: &[i16]) {
+        let user_key = (self.guild_id, user_id);
+        let ingest_params = self.ingest_params();
+        let mut stream = self.streams.entry(user_key).or_default();
+        let processed = stream
+            .frontend
+            .push_stereo_pcm(decoded, self.enable_denoiser);
+        if processed.speech_active {
+            self.speaking_since_tick.insert(user_id);
+        }
+        if processed.pcm_16k.is_empty() {
+            return;
+        }
+        if stream.buffer.utterance_start.is_none() && !processed.speech_active {
+            return;
+        }
 
-            if processed.speech_active
-                && self
-                    .runtime
-                    .transcription_started_notified
-                    .compare_exchange(
-                        false,
-                        true,
-                        std::sync::atomic::Ordering::SeqCst,
-                        std::sync::atomic::Ordering::SeqCst,
+        if processed.speech_active
+            && self
+                .runtime
+                .transcription_started_notified
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            let http = Arc::clone(&self.http);
+            let text_channel = self.text_channel;
+            let voice_channel = self.voice_channel;
+            tokio::spawn(async move {
+                let _ = text_channel
+                    .say(
+                        &http,
+                        format!("Started transcribing in <#{}>.", voice_channel.get()),
                     )
-                    .is_ok()
-            {
-                let http = Arc::clone(&self.http);
-                let text_channel = self.text_channel;
-                let voice_channel = self.voice_channel;
-                tokio::spawn(async move {
-                    let _ = text_channel
-                        .say(
-                            &http,
-                            format!("Started transcribing in <#{}>.", voice_channel.get()),
-                        )
-                        .await;
-                });
+                    .await;
+            });
+        }
+
+        let noise_rms_ema = stream.frontend.noise_rms_ema();
+        let rollover = append_processed_chunk(
+            &mut stream.buffer,
+            ProcessedSpeechChunk {
+                pcm_16k: processed.pcm_16k,
+                speech_active: processed.speech_active,
+            },
+            ingest_params,
+            Instant::now(),
+        );
+        drop(stream);
+
+        if let IngestOutcome::Rollover {
+            start_ts,
+            pcm,
+            voiced_ticks,
+        } = rollover
+        {
+            self.dispatch(user_id, "rollover", start_ts, pcm, voiced_ticks, noise_rms_ema);
+        }
+    }
+
+    /// Advances silence for every tracked user who sent no speech since the
+    /// previous tick, and dispatches utterances that reached an endpoint.
+    pub fn tick(&mut self) {
+        let ingest_params = self.ingest_params();
+        let speaking = std::mem::take(&mut self.speaking_since_tick);
+        let tracked_users: Vec<UserId> = self
+            .streams
+            .iter()
+            .filter(|entry| entry.key().0 == self.guild_id)
+            .map(|entry| entry.key().1)
+            .collect();
+
+        for user_id in tracked_users {
+            if speaking.contains(&user_id) {
+                continue;
             }
+            let endpoint = self
+                .streams
+                .get_mut(&(self.guild_id, user_id))
+                .and_then(|mut stream| {
+                    match advance_silence(&mut stream.buffer, ingest_params, Instant::now()) {
+                        IngestOutcome::Endpoint {
+                            start_ts,
+                            mut pcm,
+                            voiced_ticks,
+                            silent_ticks,
+                        } => {
+                            trim_finalize_tail(&mut pcm, silent_ticks);
+                            Some((start_ts, pcm, voiced_ticks, stream.frontend.noise_rms_ema()))
+                        }
+                        _ => None,
+                    }
+                });
+            if let Some((start_ts, pcm, voiced_ticks, noise_rms_ema)) = endpoint {
+                self.dispatch(user_id, "silence", start_ts, pcm, voiced_ticks, noise_rms_ema);
+            }
+        }
+    }
 
-            let cleaned = processed.pcm_16k;
-            let cleaned_len = cleaned.len();
-            let noise_rms_ema = stream.frontend.noise_rms_ema();
-            let maybe_rollover_final = match append_processed_chunk(
-                &mut stream.buffer,
-                ProcessedSpeechChunk {
-                    pcm_16k: cleaned,
-                    speech_active: processed.speech_active,
-                },
-                ingest_params,
-                Instant::now(),
-            ) {
-                IngestOutcome::Rollover {
-                    start_ts,
-                    pcm,
-                    voiced_ticks,
-                    ..
-                } => Some((start_ts, pcm, voiced_ticks, noise_rms_ema)),
-                _ => None,
-            };
-
-            tracing::trace!(
+    fn dispatch(
+        &self,
+        user_id: UserId,
+        stage: &'static str,
+        start_ts: Instant,
+        pcm: Vec<f32>,
+        voiced_ticks: u32,
+        noise_rms_ema: f32,
+    ) {
+        if let Err(rejection) = should_dispatch_chunk(&pcm, voiced_ticks, noise_rms_ema) {
+            tracing::debug!(
                 guild = %self.guild_id,
                 user = %user_id,
-                ssrc = %ssrc,
-                samples = cleaned_len,
-                "processed 16k pcm tick"
+                stage,
+                reason = rejection.reason,
+                voiced_ticks = rejection.voiced_ticks,
+                rms = rejection.rms,
+                floor = rejection.floor,
+                "dispatch gate rejected utterance"
             );
-
-            if let Some((start_ts, pcm, voiced_ticks, noise_rms_ema)) = maybe_rollover_final {
-                if let Err(rejection) = should_dispatch_chunk(&pcm, voiced_ticks, noise_rms_ema) {
-                    tracing::debug!(
-                        guild = %self.guild_id,
-                        user = %user_id,
-                        stage = "rollover",
-                        reason = rejection.reason,
-                        voiced_ticks = rejection.voiced_ticks,
-                        rms = rejection.rms,
-                        floor = rejection.floor,
-                        "dispatch gate rejected utterance"
-                    );
-                    continue;
-                }
-                self.runtime
-                    .transcription_inflight
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                queue_decode_job(DecodeJob {
-                    guild_id: self.guild_id,
-                    user_id,
-                    start_ts,
-                    stage: "rollover",
-                    pcm,
-                    enqueued_at: Instant::now(),
-                    runtime: Arc::clone(&self.runtime),
-                    asr: Arc::clone(&self.asr),
-                    live_transcript_debug: self.live_transcript_debug,
-                });
-            }
+            return;
         }
-
-        let tracked_users: Vec<(GuildId, UserId)> = self.streams.iter().map(|e| *e.key()).collect();
-        for user_key in tracked_users {
-            if user_key.0 != self.guild_id {
-                continue;
-            }
-            let user_id = user_key.1;
-            if currently_speaking.contains(&user_id) {
-                continue;
-            }
-
-            let mut maybe_job = None;
-            if let Some(mut stream) = self.streams.get_mut(&user_key) {
-                if let IngestOutcome::Endpoint {
-                    start_ts,
-                    mut pcm,
-                    voiced_ticks,
-                    silent_ticks,
-                } = advance_silence(&mut stream.buffer, ingest_params, Instant::now())
-                {
-                    trim_finalize_tail(&mut pcm, silent_ticks);
-                    let noise_rms_ema = stream.frontend.noise_rms_ema();
-                    maybe_job = Some((start_ts, pcm, voiced_ticks, noise_rms_ema));
-                }
-            }
-
-            if let Some((start_ts, pcm, voiced_ticks, noise_rms_ema)) = maybe_job {
-                if let Err(rejection) = should_dispatch_chunk(&pcm, voiced_ticks, noise_rms_ema) {
-                    tracing::debug!(
-                        guild = %self.guild_id,
-                        user = %user_id,
-                        stage = "silence",
-                        reason = rejection.reason,
-                        voiced_ticks = rejection.voiced_ticks,
-                        rms = rejection.rms,
-                        floor = rejection.floor,
-                        "dispatch gate rejected utterance"
-                    );
-                    continue;
-                }
-                self.runtime
-                    .transcription_inflight
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                queue_decode_job(DecodeJob {
-                    guild_id: self.guild_id,
-                    user_id,
-                    start_ts,
-                    stage: "silence",
-                    pcm,
-                    enqueued_at: Instant::now(),
-                    runtime: Arc::clone(&self.runtime),
-                    asr: Arc::clone(&self.asr),
-                    live_transcript_debug: self.live_transcript_debug,
-                });
-            }
-        }
-
-        None
+        self.runtime
+            .transcription_inflight
+            .fetch_add(1, Ordering::SeqCst);
+        queue_decode_job(DecodeJob {
+            guild_id: self.guild_id,
+            user_id,
+            start_ts,
+            stage,
+            pcm,
+            enqueued_at: Instant::now(),
+            runtime: Arc::clone(&self.runtime),
+            asr: Arc::clone(&self.asr),
+            live_transcript_debug: self.live_transcript_debug,
+        });
     }
 }
 

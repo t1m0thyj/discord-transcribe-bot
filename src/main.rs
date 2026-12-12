@@ -3,6 +3,7 @@ mod app;
 mod asr;
 mod cli;
 mod config;
+mod voice;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -11,7 +12,6 @@ use anyhow::Context as _;
 use serenity::all::{GatewayIntents, Interaction};
 use serenity::async_trait;
 use serenity::prelude::*;
-use songbird::SerenityInit;
 
 use app::AppState;
 use config::AppConfig;
@@ -45,12 +45,20 @@ impl EventHandler for Handler {
         }
     }
 
+    async fn voice_server_update(&self, _ctx: Context, event: serenity::all::VoiceServerUpdateEvent) {
+        self.state.voice.voice_server_update(&event).await;
+    }
+
     async fn voice_state_update(
         &self,
         ctx: Context,
         old: Option<serenity::all::VoiceState>,
         new: serenity::all::VoiceState,
     ) {
+        if new.user_id == ctx.cache.current_user().id {
+            self.state.voice.voice_state_update(&new).await;
+        }
+
         if let Some(guild_id) = new.guild_id {
             app::maybe_autojoin_on_voice_state(
                 &ctx,
@@ -94,7 +102,7 @@ async fn run() -> anyhow::Result<()> {
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
                 tracing_subscriber::EnvFilter::new(
-                    "warn,transcribe_bot=info,serenity=warn,songbird=warn,songbird::driver::tasks::udp_rx=warn,songbird::driver::tasks::udp_rx::ssrc_state=warn",
+                    "warn,transcribe_bot=info",
                 )
             }),
         )
@@ -126,21 +134,18 @@ async fn run() -> anyhow::Result<()> {
 
     let cfg = AppConfig::from_env()?;
 
-    let state = Arc::new(AppState::new(cfg.clone()).context("initializing app state")?);
+    let voice = voice::Voice::start()
+        .await
+        .context("starting the voice sidecar")?;
+    let state = Arc::new(AppState::new(cfg.clone(), voice).context("initializing app state")?);
 
     let intents = GatewayIntents::GUILDS
         | GatewayIntents::GUILD_MESSAGES
         | GatewayIntents::MESSAGE_CONTENT
         | GatewayIntents::GUILD_VOICE_STATES;
 
-    let songbird = songbird::Songbird::serenity();
-    songbird.set_config(songbird::Config::default().decode_mode(
-        songbird::driver::DecodeMode::Decode(songbird::driver::DecodeConfig::default()),
-    ));
-
     let mut client = serenity::Client::builder(&cfg.discord_token, intents)
         .event_handler(Handler { state })
-        .register_songbird_with(songbird)
         .await?;
 
     client.start().await?;

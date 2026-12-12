@@ -1,0 +1,13 @@
+{
+  "name": "transcribe-bot-voice-sidecar",
+  "private": true,
+  "description": "Discord voice receive for transcribe-bot, using @discordjs/voice",
+  "type": "module",
+  "main": "index.mjs",
+  "scripts": {
+    "build": "bun build --compile --minify index.mjs --outfile voice-sidecar --external ffmpeg-static --external @discordjs/opus --external opusscript --external node-opus --external @evan/opus --external sodium-native --external sodium --external libsodium-wrappers --external @stablelib/xchacha20poly1305 --external @noble/ciphers"
+  },
+  "dependencies": {
+    "@discordjs/voice": "0.19.2"
+  }
+}
